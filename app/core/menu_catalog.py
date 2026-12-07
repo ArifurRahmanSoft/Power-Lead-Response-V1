@@ -6,6 +6,12 @@ class MenuDefinition:
     key: str
     label: str
     actions: tuple[str, ...]
+    permission_keys: tuple[str, ...] | None = None
+
+    def resolved_permission_keys(self) -> tuple[str, ...]:
+        if self.permission_keys is not None:
+            return self.permission_keys
+        return tuple(f"{self.key}.{action}" for action in self.actions)
 
 
 MENU_CATALOG: tuple[MenuDefinition, ...] = (
@@ -15,7 +21,40 @@ MENU_CATALOG: tuple[MenuDefinition, ...] = (
         "Leads",
         ("view", "create", "update", "delete", "export", "import", "assign", "status"),
     ),
+    MenuDefinition(
+        "all_leads",
+        "All Leads",
+        ("view",),
+        ("leads.view",),
+    ),
+    # Follow-ups reuse the established Lead permissions. This registers a
+    # navigation/menu surface without creating a parallel authorization model.
+    MenuDefinition(
+        "follow_ups",
+        "Follow-ups",
+        ("view", "create", "update", "assign"),
+        ("leads.view", "leads.update", "leads.update", "leads.assign"),
+    ),
+    # Booking menu actions are the established Lead view/update/assign domain.
+    MenuDefinition(
+        "bookings",
+        "Bookings",
+        ("view", "create", "update", "assign"),
+        ("leads.view", "leads.update", "leads.update", "leads.assign"),
+    ),
     MenuDefinition("customers", "Customers", ("view", "create", "update", "convert")),
+    # Clinic navigation label backed by the canonical Customer permission model.
+    MenuDefinition(
+        "patients",
+        "Patients",
+        ("view", "create", "update", "convert"),
+        (
+            "customers.view",
+            "customers.create",
+            "customers.update",
+            "customers.convert",
+        ),
+    ),
     MenuDefinition(
         "workflows",
         "Workflows",
@@ -29,7 +68,21 @@ MENU_CATALOG: tuple[MenuDefinition, ...] = (
     ),
     MenuDefinition("mail", "Mail", ("view", "manage", "test", "send", "cancel")),
     MenuDefinition("mail.templates", "Mail Templates", ("view", "manage", "approve")),
+    MenuDefinition(
+        "mail.receiver_accounts",
+        "Receiver Accounts",
+        ("view", "manage"),
+        ("mail.receivers.view", "mail.receivers.manage"),
+    ),
+    MenuDefinition(
+        "messages.receive_mail",
+        "Receive Mail",
+        ("view", "reply", "sync"),
+        ("mail.inbox.view", "mail.inbox.reply", "mail.inbox.sync"),
+    ),
     MenuDefinition("messages", "Messages", ("view", "send")),
+    MenuDefinition("services", "Services", ("view", "create", "update", "delete")),
+    MenuDefinition("reports", "Reports", ("view", "export")),
     MenuDefinition(
         "settings.roles",
         "Role Setup",
@@ -53,9 +106,9 @@ MENU_CATALOG: tuple[MenuDefinition, ...] = (
 )
 
 MENU_PERMISSION_KEYS = frozenset(
-    f"{menu.key}.{action}"
+    permission_key
     for menu in MENU_CATALOG
-    for action in menu.actions
+    for permission_key in menu.resolved_permission_keys()
 )
 PRIVILEGED_MANAGEMENT_KEYS = frozenset(
     key for key in MENU_PERMISSION_KEYS if key.startswith("settings.")

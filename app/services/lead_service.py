@@ -36,6 +36,7 @@ from app.schemas.lead import (
     validation_errors,
 )
 from app.utils.lead_normalization import country_name_to_code
+from app.services.lead_operational_service import attach_lead_operational_summaries
 
 
 class LeadNotFoundError(Exception):
@@ -81,7 +82,7 @@ class LeadPermissionError(Exception):
     pass
 
 
-def _tracking_id() -> str:
+def generate_tracking_id() -> str:
     return f"LD-{uuid.uuid4().hex.upper()}"
 
 
@@ -89,7 +90,7 @@ def _is_staff(context: WorkspaceContext) -> bool:
     return context.role == RoleKey.STAFF.value
 
 
-def _enforce_scope(context: WorkspaceContext, lead: Lead, *, write: bool) -> None:
+def enforce_lead_scope(context: WorkspaceContext, lead: Lead, *, write: bool) -> None:
     if lead.tenant_id != context.tenant.id:
         raise LeadNotFoundError
     if _is_staff(context) and lead.assigned_user_id != context.user.id:
@@ -99,7 +100,7 @@ def _enforce_scope(context: WorkspaceContext, lead: Lead, *, write: bool) -> Non
         raise LeadPermissionError
 
 
-def _validate_assignee(
+def validate_lead_assignee(
     database_session: Session,
     context: WorkspaceContext,
     assigned_user_id: uuid.UUID | None,
@@ -130,7 +131,7 @@ def create_lead(
     if payload.assigned_user_id is not None:
         if PermissionKey.LEADS_ASSIGN.value not in context.permissions:
             raise LeadPermissionError
-        _validate_assignee(database_session, context, payload.assigned_user_id)
+        validate_lead_assignee(database_session, context, payload.assigned_user_id)
     if payload.status != LeadStatus.NEW:
         if PermissionKey.LEADS_STATUS.value not in context.permissions:
             raise LeadPermissionError
@@ -143,7 +144,7 @@ def create_lead(
         **values,
         email_original=str(payload.email),
         tenant_id=context.tenant.id,
-        tracking_id=_tracking_id(),
+        tracking_id=generate_tracking_id(),
         source=LeadSource.MANUAL.value,
         created_by=context.user.id,
         updated_by=context.user.id,
@@ -186,7 +187,7 @@ def get_lead_for_context(
     lead = get_lead(database_session, context.tenant.id, lead_id)
     if lead is None:
         raise LeadNotFoundError
-    _enforce_scope(context, lead, write=False)
+    enforce_lead_scope(context, lead, write=False)
     return lead
 
 
@@ -217,14 +218,20 @@ def get_leads(
     filters: LeadFilterParams,
 ) -> Page:
     assigned_scope = context.user.id if _is_staff(context) else None
-    return list_leads(
+    now = datetime.now(timezone.utc)
+    result = list_leads(
         database_session,
         tenant_id=context.tenant.id,
         page=page,
         size=size,
         filters=filters,
         assigned_scope_user_id=assigned_scope,
+        now_utc=now,
     )
+    attach_lead_operational_summaries(
+        database_session, context, result.items, now_utc=now
+    )
+    return result
 
 
 def get_service_filter_options(
@@ -321,11 +328,14 @@ def update_lead(
     context: WorkspaceContext,
     lead_id: uuid.UUID,
     payload: LeadUpdateRequest,
+    *,
+    allow_missing_email: bool = False,
+    additional_changes: dict[str, Any] | None = None,
 ) -> Lead:
     lead = get_lead(database_session, context.tenant.id, lead_id, for_update=True)
     if lead is None:
         raise LeadNotFoundError
-    _enforce_scope(context, lead, write=True)
+    enforce_lead_scope(context, lead, write=True)
 
     changes = payload.model_dump(exclude_unset=True, mode="python")
     expected_version = int(changes.pop("row_version"))
@@ -348,7 +358,7 @@ def update_lead(
     if assignment_changed:
         if PermissionKey.LEADS_ASSIGN.value not in context.permissions:
             raise LeadPermissionError
-        _validate_assignee(database_session, context, requested_assignee_id)
+        validate_lead_assignee(database_session, context, requested_assignee_id)
         if not assignment_reason:
             raise LeadAssignmentDispositionError("assignment_reason is required")
         if task_disposition is None:
@@ -371,7 +381,7 @@ def update_lead(
             raise LeadExplicitConversionRequiredError
         _validate_transition(lead.status, LeadStatus(changes["status"]))
 
-    if not changes:
+    if not changes and not additional_changes:
         database_session.commit()
         database_session.refresh(lead)
         return lead
@@ -383,20 +393,29 @@ def update_lead(
     for field in ("status", "assigned_user_id"):
         if field in changes:
             validated_changes[field] = changes[field]
+    if additional_changes:
+        validated_changes.update(additional_changes)
     if "country" in validated_changes:
         validated_changes["country"] = country_name_to_code(validated_changes["country"])
     if "email" in validated_changes:
-        normalized_email = str(validated_changes["email"]).lower()
-        duplicate = get_active_duplicate(
-            database_session,
-            context.tenant.id,
-            normalized_email,
-            exclude_lead_id=lead.id,
-        )
-        if duplicate is not None:
-            raise LeadDuplicateError(duplicate)
-        validated_changes["email"] = normalized_email
-        validated_changes["email_original"] = normalized_email
+        if validated_changes["email"] is None:
+            if not allow_missing_email:
+                raise LeadFieldValidationError(
+                    [{"field": "email", "message": "Email cannot be null"}]
+                )
+            validated_changes["email_original"] = None
+        else:
+            normalized_email = str(validated_changes["email"]).lower()
+            duplicate = get_active_duplicate(
+                database_session,
+                context.tenant.id,
+                normalized_email,
+                exclude_lead_id=lead.id,
+            )
+            if duplicate is not None:
+                raise LeadDuplicateError(duplicate)
+            validated_changes["email"] = normalized_email
+            validated_changes["email_original"] = normalized_email
 
     status_changed = "status" in validated_changes and validated_changes["status"] != lead.status
     previous_status = lead.status
@@ -495,11 +514,16 @@ def update_lead(
         return updated_lead
     except IntegrityError as exception:
         database_session.rollback()
-        duplicate = get_active_duplicate(
-            database_session,
-            context.tenant.id,
-            str(validated_changes.get("email", lead.email)),
-            exclude_lead_id=lead.id,
+        attempted_email = validated_changes.get("email", lead.email)
+        duplicate = (
+            get_active_duplicate(
+                database_session,
+                context.tenant.id,
+                str(attempted_email),
+                exclude_lead_id=lead.id,
+            )
+            if attempted_email
+            else None
         )
         if duplicate is not None:
             raise LeadDuplicateError(duplicate) from exception
@@ -515,7 +539,7 @@ def archive_lead(
     lead = get_lead(database_session, context.tenant.id, lead_id)
     if lead is None:
         raise LeadNotFoundError
-    _enforce_scope(context, lead, write=True)
+    enforce_lead_scope(context, lead, write=True)
     if lead.row_version != row_version:
         raise LeadConflictError
     now = datetime.now(timezone.utc)

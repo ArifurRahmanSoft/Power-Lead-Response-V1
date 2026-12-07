@@ -1,11 +1,12 @@
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import (
     Boolean,
     CheckConstraint,
+    Date,
     DateTime,
     ForeignKey,
     Index,
@@ -45,6 +46,11 @@ class Lead(Base):
             "priority IN ('low', 'normal', 'high', 'urgent')",
             name="ck_t_lead_priority",
         ),
+        CheckConstraint(
+            "contact_method IS NULL OR "
+            "contact_method IN ('phone_call', 'text_message', 'email')",
+            name="ck_t_lead_contact_method",
+        ),
         CheckConstraint("revenue_amount IS NULL OR revenue_amount >= 0", name="ck_t_lead_revenue_nonnegative"),
         CheckConstraint(
             "(revenue_amount IS NULL AND revenue_currency IS NULL AND revenue_period IS NULL) OR "
@@ -60,7 +66,7 @@ class Lead(Base):
     tracking_id: Mapped[str] = mapped_column(String(40), nullable=False)
     first_name: Mapped[str] = mapped_column(String(120), nullable=False)
     last_name: Mapped[str] = mapped_column(String(120), nullable=False)
-    email: Mapped[str] = mapped_column(String(255), nullable=False)
+    email: Mapped[str | None] = mapped_column(String(255), nullable=True)
     email_original: Mapped[str | None] = mapped_column(String(255), nullable=True)
     designation: Mapped[str | None] = mapped_column(String(160), nullable=True)
     company: Mapped[str | None] = mapped_column(String(200), nullable=True)
@@ -90,6 +96,91 @@ class Lead(Base):
     )
     assigned_user_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("t_user.id", ondelete="SET NULL"), nullable=True
+    )
+    preferred_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    date_of_birth: Mapped[date | None] = mapped_column(Date, nullable=True)
+    contact_method: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    best_contact_time_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("t_d_best_contact_time.id", ondelete="RESTRICT"), nullable=True
+    )
+    preferred_language_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("t_d_preferred_language.id", ondelete="RESTRICT"), nullable=True
+    )
+    okay_voicemail: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    okay_sms: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    lead_source_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("t_d_lead_source.id", ondelete="RESTRICT"), nullable=True
+    )
+    received_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    service_interest_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("t_service.oid", ondelete="RESTRICT"), nullable=True
+    )
+    primary_concern_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("t_d_primary_concern.id", ondelete="RESTRICT"), nullable=True
+    )
+    inquiry_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    initial_lead_status_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("t_d_initial_lead_status.id", ondelete="RESTRICT"), nullable=True
+    )
+    referrer_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    referrer_role_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("t_d_referrer_role.id", ondelete="RESTRICT"), nullable=True
+    )
+    referrer_organization: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    referrer_phone: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    patient_referral_consent: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    diagnosis_status_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("t_d_diagnosis_status.id", ondelete="RESTRICT"), nullable=True
+    )
+    current_provider_status_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey("t_d_current_provider_status.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    medication_trial_status_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey("t_d_medication_trial_status.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    psychotherapy_status_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey("t_d_psychotherapy_status.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    previous_tms_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("t_d_previous_tms.id", ondelete="RESTRICT"), nullable=True
+    )
+    insurance_status_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("t_d_insurance_status.id", ondelete="RESTRICT"), nullable=True
+    )
+    implant_flag_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("t_d_implant_flag.id", ondelete="RESTRICT"), nullable=True
+    )
+    neurological_flag_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("t_d_neurological_flag.id", ondelete="RESTRICT"), nullable=True
+    )
+    clinical_handoff_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    safety_flag_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("t_d_safety_flag.id", ondelete="RESTRICT"), nullable=True
+    )
+    next_action_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("t_d_next_action.id", ondelete="RESTRICT"), nullable=True
+    )
+    follow_up_due: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    internal_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    clinic_intake_created_by: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("t_user.id", ondelete="RESTRICT"), nullable=True
+    )
+    clinic_intake_updated_by: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("t_user.id", ondelete="RESTRICT"), nullable=True
+    )
+    clinic_intake_created_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    clinic_intake_updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
     )
     consent_status: Mapped[str] = mapped_column(String(30), nullable=False, server_default="unknown")
     consent_evidence: Mapped[str | None] = mapped_column(Text, nullable=True)

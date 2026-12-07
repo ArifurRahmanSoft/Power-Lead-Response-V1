@@ -67,7 +67,9 @@ class Customer(Base):
     )
     first_name: Mapped[str] = mapped_column(String(120), nullable=False)
     last_name: Mapped[str] = mapped_column(String(120), nullable=False)
-    email: Mapped[str] = mapped_column(String(255), nullable=False)
+    # Direct Customer entry still requires email at the API boundary. Clinic
+    # attendance conversion may create a Patient without inventing an email.
+    email: Mapped[str | None] = mapped_column(String(255), nullable=True)
     designation: Mapped[str | None] = mapped_column(String(160), nullable=True)
     country: Mapped[str | None] = mapped_column(String(2), nullable=True)
     linkedin_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
@@ -149,6 +151,20 @@ class LeadConversion(Base):
             "cancelled_nurture_job_count >= 0 AND affected_task_count >= 0",
             name="ck_t_lead_conversion_counts_nonnegative",
         ),
+        CheckConstraint(
+            "(idempotency_key IS NULL AND request_hash IS NULL) OR "
+            "(idempotency_key IS NOT NULL AND request_hash IS NOT NULL)",
+            name="ck_t_lead_conversion_idempotency_pair",
+        ),
+        UniqueConstraint(
+            "tenant_id",
+            "idempotency_key",
+            name="uq_t_lead_conversion_tenant_idempotency",
+        ),
+        UniqueConstraint(
+            "source_booking_id",
+            name="uq_t_lead_conversion_source_booking",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -175,6 +191,16 @@ class LeadConversion(Base):
     converted_by: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("t_user.id", ondelete="RESTRICT"), nullable=False
     )
+    source_booking_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("t_lead_booking.id", ondelete="RESTRICT"), nullable=True
+    )
+    booking_service_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("t_service.oid", ondelete="RESTRICT"), nullable=True
+    )
+    booking_service_label: Mapped[str | None] = mapped_column(String(150), nullable=True)
+    attended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    request_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     purchased_service: Mapped[str | None] = mapped_column(String(200), nullable=True)
     reference: Mapped[str | None] = mapped_column(String(255), nullable=True)
     reason: Mapped[str | None] = mapped_column(String(1000), nullable=True)

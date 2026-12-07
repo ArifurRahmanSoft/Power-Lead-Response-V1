@@ -193,6 +193,8 @@ def test_my_tasks_due_today_overdue_and_timezone_filters(
     database_session: Session,
 ) -> None:
     roles, tenant, owner, headers = owner_setup(client, database_session)
+    tenant.clinic_timezone = "Asia/Dhaka"
+    database_session.commit()
     colleague = create_user(database_session, "task.colleague")
     add_membership(database_session, colleague, tenant, roles[RoleKey.OPERATOR])
     lead = create_lead(client, headers, "filter-task@example.com")
@@ -214,7 +216,7 @@ def test_my_tasks_due_today_overdue_and_timezone_filters(
         lead["id"],
         owner.id,
         title="Overdue",
-        due_at=(datetime.now(timezone.utc) - timedelta(days=2)).isoformat(),
+        due_at=(datetime.now(timezone.utc).astimezone(zone) - timedelta(days=2)).isoformat(),
     )
     create_task(
         client,
@@ -222,7 +224,7 @@ def test_my_tasks_due_today_overdue_and_timezone_filters(
         lead["id"],
         colleague.id,
         title="Colleague task",
-        due_at=(datetime.now(timezone.utc) + timedelta(days=2)).isoformat(),
+        due_at=(datetime.now(timezone.utc).astimezone(zone) + timedelta(days=2)).isoformat(),
     )
 
     mine = client.get("/api/tasks?assigned_to_me=true", headers=headers)

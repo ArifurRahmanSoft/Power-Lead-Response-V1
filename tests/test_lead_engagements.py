@@ -54,7 +54,7 @@ def create_outbound_activity(
 def booking_payload(user_id: uuid.UUID, **overrides: object) -> dict[str, object]:
     payload: dict[str, object] = {
         "scheduled_at": (datetime.now(timezone.utc) + timedelta(days=2)).isoformat(),
-        "timezone": "Asia/Dhaka",
+        "timezone": "UTC",
         "responsible_user_id": str(user_id),
         "source": "phone",
         "status": "scheduled",

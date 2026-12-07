@@ -1,7 +1,7 @@
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -24,6 +24,8 @@ from app.schemas.customer import (
 from app.schemas.lead import LeadData, LeadEngageRequest, LeadResponse
 from app.services.customer_service import (
     CustomerConversionConflictError,
+    CustomerConversionEligibilityError,
+    CustomerConversionIdempotencyConflictError,
     CustomerConversionLeadNotFoundError,
     CustomerConversionPermissionError,
     CustomerConversionStateError,
@@ -70,6 +72,22 @@ def _raise_customer_error(exception: Exception) -> None:
             status_code=409,
             detail="Lead was modified by another request",
         ) from exception
+    if isinstance(exception, CustomerConversionIdempotencyConflictError):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "idempotency_conflict",
+                "message": "Idempotency-Key was already used for another Patient conversion request",
+            },
+        ) from exception
+    if isinstance(exception, CustomerConversionEligibilityError):
+        status_code = 409
+        if exception.code in {"invalid_idempotency_key"}:
+            status_code = 422
+        raise HTTPException(
+            status_code=status_code,
+            detail={"code": exception.code, "message": str(exception)},
+        ) from exception
     if isinstance(exception, CustomerConversionStateError):
         raise HTTPException(status_code=409, detail=str(exception)) from exception
     if isinstance(exception, CustomerDuplicateError):
@@ -98,6 +116,9 @@ def convert_lead_route(
         Depends(require_permission(PermissionKey.LEADS_VIEW)),
     ],
     database_session: Annotated[Session, Depends(get_db)],
+    idempotency_key: Annotated[
+        str | None, Header(alias="Idempotency-Key", min_length=8, max_length=120)
+    ] = None,
 ) -> LeadConversionResponse:
     try:
         result = convert_lead_to_customer(
@@ -105,6 +126,7 @@ def convert_lead_route(
             context,
             lead_id,
             payload,
+            idempotency_key=idempotency_key,
         )
     except Exception as exception:
         _raise_customer_error(exception)

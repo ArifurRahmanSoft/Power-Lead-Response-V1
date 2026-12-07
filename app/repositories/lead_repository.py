@@ -1,6 +1,6 @@
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import func, or_, select, update
@@ -14,12 +14,22 @@ from app.models.lead import (
     LeadImportRow,
 )
 from app.models.membership import TenantMembership
+from app.models.customer import LeadConversion
+from app.models.service import Service
 from app.models.user import User
 from app.models.outbound_message import OutboundMessage
 from app.models.sms_message import SmsMessage
 from app.core.lead_catalogs import LeadStatus
-from app.schemas.lead import LeadFilterParams
+from app.schemas.lead import (
+    AllLeadConversionFilter,
+    AllLeadFilterParams,
+    LeadFilterParams,
+)
 from app.utils.lead_normalization import country_name_to_code
+from app.repositories.lead_operational_repository import (
+    operational_position_expression,
+    overdue_follow_up_exists_expression,
+)
 
 
 @dataclass(frozen=True)
@@ -32,6 +42,15 @@ class Page:
 class ServiceOptionRecord:
     label: str
     value: str
+
+
+@dataclass(frozen=True)
+class AllLeadRecord:
+    lead: Lead
+    service_label: str | None
+    assigned_user_label: str | None
+    conversion_id: uuid.UUID | None
+    patient_id: uuid.UUID | None
 
 
 def get_active_duplicate(
@@ -90,7 +109,9 @@ def lead_filter_conditions(
     tenant_id: uuid.UUID,
     filters: LeadFilterParams,
     assigned_scope_user_id: uuid.UUID | None,
+    now_utc: datetime | None = None,
 ) -> list[Any]:
+    calculation_time = now_utc or datetime.now(timezone.utc)
     conditions: list[Any] = [
         Lead.tenant_id == tenant_id,
         Lead.deleted_at.is_(None),
@@ -130,6 +151,21 @@ def lead_filter_conditions(
         conditions.append(func.coalesce(latest_state, "not_contacted_by_email") == filters.email_state)
     if filters.email_stage:
         conditions.append(latest_stage == filters.email_stage)
+    if (
+        filters.operational_position is not None
+        and filters.operational_position.value != "all"
+    ):
+        conditions.append(
+            operational_position_expression(calculation_time)
+            == filters.operational_position.value
+        )
+    if filters.has_overdue_follow_up is not None:
+        overdue_exists = overdue_follow_up_exists_expression(calculation_time)
+        conditions.append(
+            overdue_exists
+            if filters.has_overdue_follow_up
+            else ~overdue_exists
+        )
     return conditions
 
 
@@ -140,11 +176,13 @@ def list_authorized_lead_ids(
     filters: LeadFilterParams,
     assigned_scope_user_id: uuid.UUID | None,
     limit: int,
+    now_utc: datetime | None = None,
 ) -> tuple[list[uuid.UUID], int]:
     conditions = lead_filter_conditions(
         tenant_id=tenant_id,
         filters=filters,
         assigned_scope_user_id=assigned_scope_user_id,
+        now_utc=now_utc,
     )
     total = database_session.scalar(select(func.count(Lead.id)).where(*conditions)) or 0
     ids = list(database_session.scalars(
@@ -247,11 +285,13 @@ def list_leads(
     size: int,
     filters: LeadFilterParams,
     assigned_scope_user_id: uuid.UUID | None,
+    now_utc: datetime | None = None,
 ) -> Page:
     conditions = lead_filter_conditions(
         tenant_id=tenant_id,
         filters=filters,
         assigned_scope_user_id=assigned_scope_user_id,
+        now_utc=now_utc,
     )
 
     total = database_session.scalar(select(func.count(Lead.id)).where(*conditions)) or 0
@@ -267,6 +307,119 @@ def list_leads(
     attach_email_summaries(database_session, items)
     attach_sms_summaries(database_session, items)
     return Page(items=items, total=total)
+
+
+def list_all_leads(
+    database_session: Session,
+    *,
+    tenant_id: uuid.UUID,
+    page: int,
+    size: int,
+    filters: AllLeadFilterParams,
+    assigned_scope_user_id: uuid.UUID | None,
+    now_utc: datetime,
+) -> Page:
+    conversion_exists = (
+        select(LeadConversion.id)
+        .where(
+            LeadConversion.tenant_id == tenant_id,
+            LeadConversion.lead_id == Lead.id,
+        )
+        .correlate(Lead)
+        .exists()
+    )
+    conversion_id = (
+        select(LeadConversion.id)
+        .where(
+            LeadConversion.tenant_id == tenant_id,
+            LeadConversion.lead_id == Lead.id,
+        )
+        .correlate(Lead)
+        .scalar_subquery()
+    )
+    patient_id = (
+        select(LeadConversion.customer_id)
+        .where(
+            LeadConversion.tenant_id == tenant_id,
+            LeadConversion.lead_id == Lead.id,
+        )
+        .correlate(Lead)
+        .scalar_subquery()
+    )
+    conditions: list[Any] = [
+        Lead.tenant_id == tenant_id,
+        Lead.deleted_at.is_(None),
+    ]
+    if assigned_scope_user_id is not None:
+        conditions.append(Lead.assigned_user_id == assigned_scope_user_id)
+    if filters.search:
+        term = f"%{filters.search}%"
+        full_name = func.trim(Lead.first_name + " " + Lead.last_name)
+        conditions.append(
+            or_(
+                Lead.first_name.ilike(term),
+                Lead.last_name.ilike(term),
+                full_name.ilike(term),
+                Lead.tracking_id.ilike(term),
+                func.coalesce(Lead.email, "").ilike(term),
+                func.coalesce(Lead.phone, "").ilike(term),
+                func.coalesce(Lead.whatsapp_number, "").ilike(term),
+            )
+        )
+    if filters.service_id is not None:
+        conditions.append(Lead.service_interest_id == filters.service_id)
+    if filters.status is not None:
+        conditions.append(Lead.status == filters.status.value)
+    if filters.assigned_user_id is not None:
+        conditions.append(Lead.assigned_user_id == filters.assigned_user_id)
+    if (
+        filters.operational_position is not None
+        and filters.operational_position.value != "all"
+    ):
+        conditions.append(
+            operational_position_expression(now_utc)
+            == filters.operational_position.value
+        )
+    if filters.conversion == AllLeadConversionFilter.CONVERTED:
+        conditions.append(conversion_exists)
+    elif filters.conversion == AllLeadConversionFilter.NOT_CONVERTED:
+        conditions.append(~conversion_exists)
+
+    total = database_session.scalar(
+        select(func.count(func.distinct(Lead.id))).where(*conditions)
+    ) or 0
+    rows = database_session.execute(
+        select(
+            Lead,
+            Service.service_name.label("service_label"),
+            User.name.label("assigned_user_label"),
+            conversion_id.label("conversion_id"),
+            patient_id.label("patient_id"),
+        )
+        .outerjoin(
+            Service,
+            (Service.tenant_id == Lead.tenant_id)
+            & (Service.oid == Lead.service_interest_id),
+        )
+        .outerjoin(User, User.id == Lead.assigned_user_id)
+        .where(*conditions)
+        .order_by(Lead.created_at.desc(), Lead.id.desc())
+        .offset((page - 1) * size)
+        .limit(size)
+    ).all()
+    return Page(
+        items=[
+            AllLeadRecord(
+                lead=row[0],
+                service_label=row.service_label,
+                assigned_user_label=row.assigned_user_label,
+                conversion_id=row.conversion_id,
+                patient_id=row.patient_id,
+            )
+            for row in rows
+        ],
+        total=int(total),
+    )
 
 
 def list_service_options(
@@ -444,6 +597,29 @@ def list_import_rows(
     if statuses:
         statement = statement.where(LeadImportRow.status.in_(statuses))
     return list(database_session.scalars(statement.order_by(LeadImportRow.row_number)).all())
+
+
+def list_import_rows_page(
+    database_session: Session,
+    batch_id: uuid.UUID,
+    *,
+    page: int,
+    size: int,
+) -> Page:
+    condition = LeadImportRow.batch_id == batch_id
+    total = database_session.scalar(
+        select(func.count(LeadImportRow.id)).where(condition)
+    ) or 0
+    items = list(
+        database_session.scalars(
+            select(LeadImportRow)
+            .where(condition)
+            .order_by(LeadImportRow.row_number.asc())
+            .offset((page - 1) * size)
+            .limit(size)
+        ).all()
+    )
+    return Page(items=items, total=total)
 
 
 def list_import_error_rows(

@@ -1,0 +1,590 @@
+import base64
+from collections.abc import Generator
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qs, urlsplit
+import uuid
+
+from fastapi.testclient import TestClient
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.core.permissions import PermissionKey, RoleKey
+from app.main import app
+from app.models.gmail_receiver import (
+    GmailOAuthOperation,
+    GmailReceiverAccount,
+    GmailReplyOperation,
+    ReceivedMailMessage,
+)
+from app.models.lead import Lead
+from app.models.membership import MembershipPermission, TenantMembership
+from app.models.role import Permission, Role
+from app.models.user import User
+from app.providers.gmail import (
+    GMAIL_REQUIRED_SCOPES,
+    GmailHistoryExpiredError,
+    GmailHistoryPage,
+    GmailProfile,
+    GmailReplyResult,
+    GmailReplyUnknownError,
+    GmailToken,
+    get_gmail_provider,
+)
+from app.utils.credential_encryption import decrypt_credential, encrypt_credential
+from app.utils.password import hash_password
+from tests.test_sender_accounts import PASSWORD, login, make_workspace_user, owner_setup
+
+
+def _encoded(value: str) -> str:
+    return base64.urlsafe_b64encode(value.encode()).decode().rstrip("=")
+
+
+def _message(
+    message_id: str,
+    thread_id: str,
+    *,
+    sender: str = "Person One <person@example.com>",
+    labels: list[str] | None = None,
+    html: str | None = None,
+    attachment: bool = False,
+) -> dict[str, object]:
+    body = html or "Hello from Gmail"
+    parts: list[dict[str, object]] = [
+        {
+            "mimeType": "text/html" if html else "text/plain",
+            "filename": "",
+            "headers": [],
+            "body": {"data": _encoded(body), "size": len(body)},
+        }
+    ]
+    if attachment:
+        parts.append(
+            {
+                "mimeType": "text/plain",
+                "filename": "safe-note.txt",
+                "headers": [{"name": "Content-Disposition", "value": "attachment"}],
+                "body": {"attachmentId": "attachment-1", "size": 12},
+            }
+        )
+    return {
+        "id": message_id,
+        "threadId": thread_id,
+        "labelIds": labels or ["INBOX", "UNREAD"],
+        "internalDate": "1765000000000",
+        "snippet": "Hello from Gmail",
+        "payload": {
+            "mimeType": "multipart/mixed",
+            "headers": [
+                {"name": "From", "value": sender},
+                {"name": "To", "value": "receiver@example.com"},
+                {"name": "Subject", "value": "Fixture subject"},
+                {"name": "Message-ID", "value": f"<{message_id}@example.com>"},
+                {"name": "References", "value": "<root@example.com>"},
+            ],
+            "body": {},
+            "parts": parts,
+        },
+    }
+
+
+class MockGmailProvider:
+    configured = True
+    redirect_uri = "https://api.example.test/api/integrations/google/gmail/oauth/callback"
+
+    def __init__(self) -> None:
+        self.email = "receiver@example.com"
+        self.refresh_token: str | None = "fixture-refresh-token"
+        self.scopes = tuple(sorted(GMAIL_REQUIRED_SCOPES))
+        self.messages: dict[str, dict[str, object]] = {}
+        self.pages: list[tuple[tuple[str, ...], str | None]] = [((), None)]
+        self.history_pages: list[GmailHistoryPage | Exception] = []
+        self.attachment = b"fixture data"
+        self.reply_calls: list[dict[str, object]] = []
+        self.unknown_reply = False
+
+    def configuration_diagnostic(self) -> dict[str, bool]:
+        return {
+            "GOOGLE_CLIENT_ID": True,
+            "GOOGLE_CLIENT_SECRET": True,
+            "GOOGLE_OAUTH_REDIRECT_URI": True,
+            "redirect_uri_format_valid": True,
+        }
+
+    def authorization_url(self, *, state: str, login_hint: str | None = None) -> str:
+        hint = f"&login_hint={login_hint}" if login_hint else ""
+        return f"https://accounts.example.test/auth?state={state}{hint}"
+
+    async def exchange_code(self, code: str, *, redirect_uri: str) -> GmailToken:
+        assert code == "fixture-code"
+        assert redirect_uri == self.redirect_uri
+        return GmailToken(
+            access_token="fixture-access-token",
+            refresh_token=self.refresh_token,
+            expires_in=3600,
+            granted_scopes=self.scopes,
+        )
+
+    async def refresh_access_token(self, refresh_token: str) -> GmailToken:
+        assert refresh_token == "fixture-refresh-token"
+        return GmailToken("refreshed-access", None, 3600, self.scopes)
+
+    async def get_profile(self, access_token: str) -> GmailProfile:
+        assert access_token in {"fixture-access-token", "refreshed-access"}
+        return GmailProfile(email_address=self.email, history_id="history-final")
+
+    async def list_messages(self, access_token: str, **kwargs):
+        del access_token, kwargs
+        return self.pages.pop(0)
+
+    async def list_history(self, access_token: str, **kwargs):
+        del access_token, kwargs
+        page = self.history_pages.pop(0)
+        if isinstance(page, Exception):
+            raise page
+        return page
+
+    async def get_message(self, access_token: str, message_id: str):
+        del access_token
+        return self.messages[message_id]
+
+    async def get_attachment(self, access_token: str, message_id: str, attachment_id: str):
+        del access_token
+        assert message_id in self.messages
+        assert attachment_id == "attachment-1"
+        return self.attachment
+
+    async def send_reply(self, access_token: str, **kwargs):
+        del access_token
+        self.reply_calls.append(kwargs)
+        if self.unknown_reply:
+            raise GmailReplyUnknownError
+        return GmailReplyResult(message_id="sent-provider-1", thread_id=kwargs["provider_thread_id"])
+
+
+@contextmanager
+def override_provider(provider: MockGmailProvider) -> Generator[None, None, None]:
+    app.dependency_overrides[get_gmail_provider] = lambda: provider
+    try:
+        yield
+    finally:
+        app.dependency_overrides.pop(get_gmail_provider, None)
+
+
+def _connect(
+    client: TestClient,
+    database_session: Session,
+    headers: dict[str, str],
+    provider: MockGmailProvider,
+    *,
+    display_label: str = "Support Inbox",
+) -> GmailReceiverAccount:
+    started = client.post(
+        "/api/mail/receiver-accounts/connect/initiate",
+        headers=headers,
+        json={"display_label": display_label},
+    )
+    assert started.status_code == 200, started.text
+    start_data = started.json()["data"]
+    state = parse_qs(urlsplit(start_data["authorization_url"]).query)["state"][0]
+    completed = client.get(
+        "/api/integrations/google/gmail/oauth/callback",
+        params={"state": state, "code": "fixture-code"},
+    )
+    assert completed.status_code == 200, completed.text
+    database_session.expire_all()
+    account = database_session.scalar(select(GmailReceiverAccount))
+    assert account is not None
+    return account
+
+
+def test_oauth_connect_encrypts_credentials_and_rejects_replay(
+    client: TestClient,
+    database_session: Session,
+) -> None:
+    _, _, _, headers = owner_setup(client, database_session)
+    provider = MockGmailProvider()
+    with override_provider(provider):
+        started = client.post(
+            "/api/mail/receiver-accounts/connect/initiate",
+            headers=headers,
+            json={"display_label": "Private Support"},
+        )
+        state = parse_qs(urlsplit(started.json()["data"]["authorization_url"]).query)["state"][0]
+        completed = client.get(
+            "/api/integrations/google/gmail/oauth/callback",
+            params={"state": state, "code": "fixture-code"},
+        )
+        replay = client.get(
+            "/api/integrations/google/gmail/oauth/callback",
+            params={"state": state, "code": "fixture-code"},
+        )
+
+    assert completed.status_code == 200
+    assert replay.status_code == 400
+    account = database_session.scalar(select(GmailReceiverAccount))
+    assert account is not None
+    assert account.verified_email == "receiver@example.com"
+    assert decrypt_credential(account.access_token_ciphertext) == "fixture-access-token"
+    assert decrypt_credential(account.refresh_token_ciphertext) == "fixture-refresh-token"
+    response = client.get(f"/api/mail/receiver-accounts/{account.id}", headers=headers)
+    assert "token" not in response.text.lower()
+
+
+def test_partial_grant_and_cross_workspace_mailbox_conflict_are_safe(
+    client: TestClient,
+    database_session: Session,
+) -> None:
+    roles, _, _, first_headers = owner_setup(client, database_session)
+    provider = MockGmailProvider()
+    with override_provider(provider):
+        _connect(client, database_session, first_headers, provider)
+        _, second_owner = make_workspace_user(database_session, roles[RoleKey.OWNER], "gmail-other")
+        second_headers = login(client, second_owner)
+        started = client.post(
+            "/api/mail/receiver-accounts/connect/initiate",
+            headers=second_headers,
+            json={},
+        ).json()["data"]
+        state = parse_qs(urlsplit(started["authorization_url"]).query)["state"][0]
+        conflict = client.get(
+            "/api/integrations/google/gmail/oauth/callback",
+            params={"state": state, "code": "fixture-code"},
+        )
+
+        provider.email = "partial@example.com"
+        provider.scopes = (next(iter(GMAIL_REQUIRED_SCOPES)),)
+        partial_start = client.post(
+            "/api/mail/receiver-accounts/connect/initiate",
+            headers=second_headers,
+            json={},
+        ).json()["data"]
+        partial_state = parse_qs(urlsplit(partial_start["authorization_url"]).query)["state"][0]
+        partial = client.get(
+            "/api/integrations/google/gmail/oauth/callback",
+            params={"state": partial_state, "code": "fixture-code"},
+        )
+
+    assert conflict.status_code == 409
+    assert partial.status_code == 400
+    assert database_session.scalar(select(func.count(GmailReceiverAccount.id))) == 1
+
+
+def test_initial_sync_paginates_deduplicates_sanitizes_and_creates_no_lead(
+    client: TestClient,
+    database_session: Session,
+) -> None:
+    _, _, _, headers = owner_setup(client, database_session)
+    provider = MockGmailProvider()
+    provider.pages = [(('message-1',), 'next'), (('message-1', 'message-2'), None)]
+    provider.messages = {
+        "message-1": _message(
+            "message-1",
+            "thread-1",
+            html='<p>Hello</p><script>alert(1)</script><img src="https://tracker.invalid/pixel">',
+            attachment=True,
+        ),
+        "message-2": _message("message-2", "thread-1", sender="Person Two <two@example.com>"),
+    }
+    with override_provider(provider):
+        account = _connect(client, database_session, headers, provider)
+        synced = client.post(f"/api/mail/receiver-accounts/{account.id}/sync", headers=headers)
+        threads = client.get(
+            f"/api/messages/receive-mail/accounts/{account.id}/threads",
+            headers=headers,
+        )
+        thread_id = threads.json()["data"]["items"][0]["id"]
+        detail = client.get(
+            f"/api/messages/receive-mail/accounts/{account.id}/threads/{thread_id}",
+            headers=headers,
+        )
+
+    assert synced.status_code == 200, synced.text
+    assert synced.json()["data"]["imported_messages"] == 2
+    assert threads.json()["data"]["total"] == 1
+    assert detail.json()["data"]["thread"]["message_count"] == 2
+    sanitized = next(
+        item["body_html_sanitized"]
+        for item in detail.json()["data"]["messages"]
+        if item["body_html_sanitized"] is not None
+    )
+    assert "script" not in sanitized
+    assert "img" not in sanitized
+    assert database_session.scalar(select(func.count(Lead.id))) == 0
+
+
+def test_expired_history_cursor_uses_bounded_resync_without_duplicates(
+    client: TestClient,
+    database_session: Session,
+) -> None:
+    _, _, _, headers = owner_setup(client, database_session)
+    provider = MockGmailProvider()
+    provider.pages = [(('message-1',), None)]
+    provider.messages = {"message-1": _message("message-1", "thread-1")}
+    with override_provider(provider):
+        account = _connect(client, database_session, headers, provider)
+        first = client.post(f"/api/mail/receiver-accounts/{account.id}/sync", headers=headers)
+        provider.history_pages = [GmailHistoryExpiredError()]
+        provider.pages = [(('message-1',), None)]
+        second = client.post(f"/api/mail/receiver-accounts/{account.id}/sync", headers=headers)
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert second.json()["data"]["sync_mode"] == "bounded_resync"
+    assert second.json()["data"]["updated_messages"] == 1
+    assert database_session.scalar(select(func.count(ReceivedMailMessage.id))) == 1
+
+
+def test_incremental_checkpoint_paginates_and_active_lease_blocks_overlap(
+    client: TestClient,
+    database_session: Session,
+) -> None:
+    _, _, _, headers = owner_setup(client, database_session)
+    provider = MockGmailProvider()
+    provider.pages = [(('message-1',), None)]
+    provider.messages = {
+        "message-1": _message("message-1", "thread-1"),
+        "message-2": _message("message-2", "thread-2"),
+        "message-3": _message("message-3", "thread-3"),
+    }
+    with override_provider(provider):
+        account = _connect(client, database_session, headers, provider)
+        client.post(f"/api/mail/receiver-accounts/{account.id}/sync", headers=headers)
+        provider.history_pages = [
+            GmailHistoryPage(("message-2",), (), "next-history", "history-2"),
+            GmailHistoryPage(("message-3",), (), None, "history-3"),
+        ]
+        incremental = client.post(
+            f"/api/mail/receiver-accounts/{account.id}/sync",
+            headers=headers,
+        )
+        database_session.expire_all()
+        locked = database_session.get(GmailReceiverAccount, account.id)
+        assert locked is not None
+        locked.sync_lease_token = uuid.uuid4()
+        locked.sync_lease_expires_at = datetime.now(timezone.utc) + timedelta(minutes=2)
+        database_session.commit()
+        overlap = client.post(
+            f"/api/mail/receiver-accounts/{account.id}/sync",
+            headers=headers,
+        )
+
+    assert incremental.status_code == 200
+    assert incremental.json()["data"]["sync_mode"] == "incremental"
+    database_session.expire_all()
+    assert database_session.get(GmailReceiverAccount, account.id).history_id == "history-3"
+    assert database_session.scalar(select(func.count(ReceivedMailMessage.id))) == 3
+    assert overlap.status_code == 409
+
+
+def test_account_content_private_to_connector_and_tenant_isolated(
+    client: TestClient,
+    database_session: Session,
+) -> None:
+    roles, tenant, owner, owner_headers = owner_setup(client, database_session)
+    provider = MockGmailProvider()
+    with override_provider(provider):
+        account = _connect(client, database_session, owner_headers, provider)
+
+    inbox_permission = database_session.scalar(
+        select(Permission).where(Permission.key == PermissionKey.MAIL_INBOX_VIEW.value)
+    )
+    member_role = Role(key="mail_reader", name="Mail Reader", tenant_id=tenant.id, is_system=False)
+    reader = User(
+        name="Reader",
+        email="reader@example.com",
+        login_id="reader.user",
+        password_hash=hash_password(PASSWORD),
+    )
+    database_session.add_all([member_role, reader])
+    database_session.flush()
+    membership = TenantMembership(tenant_id=tenant.id, user_id=reader.id, role_id=member_role.id)
+    database_session.add(membership)
+    database_session.flush()
+    database_session.add(MembershipPermission(membership_id=membership.id, permission_id=inbox_permission.id, granted_by_user_id=owner.id))
+    database_session.commit()
+    reader_headers = login(client, reader)
+    denied = client.get(
+        f"/api/messages/receive-mail/accounts/{account.id}/threads",
+        headers=reader_headers,
+    )
+
+    _, other_owner = make_workspace_user(database_session, roles[RoleKey.OWNER], "gmail-isolated")
+    other_headers = login(client, other_owner)
+    isolated = client.get(f"/api/mail/receiver-accounts/{account.id}", headers=other_headers)
+    assert denied.status_code == 403
+    assert isolated.status_code == 404
+
+
+def test_attachment_download_is_authorized_and_safe(
+    client: TestClient,
+    database_session: Session,
+) -> None:
+    _, _, _, headers = owner_setup(client, database_session)
+    provider = MockGmailProvider()
+    provider.pages = [(('message-1',), None)]
+    provider.messages = {"message-1": _message("message-1", "thread-1", attachment=True)}
+    with override_provider(provider):
+        account = _connect(client, database_session, headers, provider)
+        client.post(f"/api/mail/receiver-accounts/{account.id}/sync", headers=headers)
+        thread = client.get(f"/api/messages/receive-mail/accounts/{account.id}/threads", headers=headers).json()["data"]["items"][0]
+        message = client.get(f"/api/messages/receive-mail/accounts/{account.id}/threads/{thread['id']}", headers=headers).json()["data"]["messages"][0]
+        attachment = message["attachments"][0]
+        downloaded = client.get(
+            f"/api/messages/receive-mail/accounts/{account.id}/messages/{message['id']}/attachments/{attachment['id']}",
+            headers=headers,
+        )
+    assert downloaded.status_code == 200
+    assert downloaded.content == b"fixture data"
+    assert downloaded.headers["x-content-type-options"] == "nosniff"
+    assert "attachment" in downloaded.headers["content-disposition"]
+
+
+def test_reply_is_threaded_idempotent_and_unknown_is_recoverable(
+    client: TestClient,
+    database_session: Session,
+) -> None:
+    _, _, _, headers = owner_setup(client, database_session)
+    provider = MockGmailProvider()
+    provider.pages = [(('message-1',), None)]
+    provider.messages = {"message-1": _message("message-1", "thread-1")}
+    with override_provider(provider):
+        account = _connect(client, database_session, headers, provider)
+        client.post(f"/api/mail/receiver-accounts/{account.id}/sync", headers=headers)
+        thread_id = client.get(f"/api/messages/receive-mail/accounts/{account.id}/threads", headers=headers).json()["data"]["items"][0]["id"]
+        first = client.post(
+            f"/api/messages/receive-mail/accounts/{account.id}/threads/{thread_id}/reply",
+            headers={**headers, "Idempotency-Key": "gmail-reply-0001"},
+            json={"body_text": "Thanks for your message."},
+        )
+        duplicate = client.post(
+            f"/api/messages/receive-mail/accounts/{account.id}/threads/{thread_id}/reply",
+            headers={**headers, "Idempotency-Key": "gmail-reply-0001"},
+            json={"body_text": "Thanks for your message."},
+        )
+        conflict = client.post(
+            f"/api/messages/receive-mail/accounts/{account.id}/threads/{thread_id}/reply",
+            headers={**headers, "Idempotency-Key": "gmail-reply-0001"},
+            json={"body_text": "Different content"},
+        )
+        provider.unknown_reply = True
+        unknown = client.post(
+            f"/api/messages/receive-mail/accounts/{account.id}/threads/{thread_id}/reply",
+            headers={**headers, "Idempotency-Key": "gmail-reply-0002"},
+            json={"body_text": "A second reply"},
+        )
+        recovered = client.get(
+            "/api/messages/receive-mail/reply-operations/recover",
+            headers={**headers, "Idempotency-Key": "gmail-reply-0002"},
+        )
+        database_session.expire_all()
+        unknown_operation = database_session.scalar(
+            select(GmailReplyOperation).where(
+                GmailReplyOperation.idempotency_key == "gmail-reply-0002"
+            )
+        )
+        reconciled_payload = _message(
+            "sent-provider-later",
+            "thread-1",
+            sender="receiver@example.com",
+            labels=["SENT"],
+        )
+        reconciled_payload["payload"]["headers"] = [
+            item
+            for item in reconciled_payload["payload"]["headers"]
+            if item["name"] != "Message-ID"
+        ] + [{"name": "Message-ID", "value": unknown_operation.rfc_message_id}]
+        provider.messages["sent-provider-later"] = reconciled_payload
+        provider.history_pages = [
+            GmailHistoryPage(
+                ("sent-provider-later",),
+                (),
+                None,
+                "history-after-reply",
+            )
+        ]
+        reconciled_sync = client.post(
+            f"/api/mail/receiver-accounts/{account.id}/sync",
+            headers=headers,
+        )
+        reconciled = client.get(
+            "/api/messages/receive-mail/reply-operations/recover",
+            headers={**headers, "Idempotency-Key": "gmail-reply-0002"},
+        )
+
+    assert first.status_code == 200
+    assert first.json()["data"]["status"] == "sent"
+    assert duplicate.json()["data"]["replayed"] is True
+    assert conflict.status_code == 409
+    assert len(provider.reply_calls) == 2
+    assert provider.reply_calls[0]["provider_thread_id"] == "thread-1"
+    assert provider.reply_calls[0]["in_reply_to"] == "<message-1@example.com>"
+    assert unknown.json()["data"]["status"] == "unknown"
+    assert recovered.json()["data"]["operation"]["status"] == "unknown"
+    assert reconciled_sync.status_code == 200
+    assert reconciled.json()["data"]["operation"]["status"] == "sent"
+
+
+def test_disconnect_preserves_history_and_reconnect_preserves_refresh_token(
+    client: TestClient,
+    database_session: Session,
+) -> None:
+    _, _, _, headers = owner_setup(client, database_session)
+    provider = MockGmailProvider()
+    provider.pages = [(('message-1',), None)]
+    provider.messages = {"message-1": _message("message-1", "thread-1")}
+    with override_provider(provider):
+        account = _connect(client, database_session, headers, provider)
+        client.post(f"/api/mail/receiver-accounts/{account.id}/sync", headers=headers)
+        original_refresh = account.refresh_token_ciphertext
+        disconnected = client.post(
+            f"/api/mail/receiver-accounts/{account.id}/disconnect",
+            headers=headers,
+            json={"row_version": account.row_version},
+        )
+        provider.refresh_token = None
+        started = client.post(
+            f"/api/mail/receiver-accounts/{account.id}/reconnect/initiate",
+            headers=headers,
+            json={},
+        ).json()["data"]
+        state = parse_qs(urlsplit(started["authorization_url"]).query)["state"][0]
+        reconnected = client.get(
+            "/api/integrations/google/gmail/oauth/callback",
+            params={"state": state, "code": "fixture-code"},
+        )
+
+    assert disconnected.status_code == 200
+    assert reconnected.status_code == 200
+    database_session.expire_all()
+    refreshed = database_session.get(GmailReceiverAccount, account.id)
+    assert refreshed.refresh_token_ciphertext == original_refresh
+    assert database_session.scalar(select(func.count(ReceivedMailMessage.id))) == 1
+
+
+def test_reconnect_rejects_different_mailbox_identity_without_overwrite(
+    client: TestClient,
+    database_session: Session,
+) -> None:
+    _, _, _, headers = owner_setup(client, database_session)
+    provider = MockGmailProvider()
+    with override_provider(provider):
+        account = _connect(client, database_session, headers, provider)
+        before_access = account.access_token_ciphertext
+        started = client.post(
+            f"/api/mail/receiver-accounts/{account.id}/reconnect/initiate",
+            headers=headers,
+            json={},
+        ).json()["data"]
+        provider.email = "different-mailbox@example.com"
+        state = parse_qs(urlsplit(started["authorization_url"]).query)["state"][0]
+        response = client.get(
+            "/api/integrations/google/gmail/oauth/callback",
+            params={"state": state, "code": "fixture-code"},
+        )
+
+    assert response.status_code == 409
+    database_session.expire_all()
+    preserved = database_session.get(GmailReceiverAccount, account.id)
+    assert preserved.verified_email == "receiver@example.com"
+    assert preserved.access_token_ciphertext == before_access

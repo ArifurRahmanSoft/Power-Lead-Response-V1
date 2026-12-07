@@ -363,6 +363,32 @@ async def extract_lead_voice_draft(
     *,
     requester_key: str,
 ) -> LeadVoiceExtractResponse:
+    transcript = await transcribe_lead_voice_upload(
+        upload,
+        provider,
+        requester_key=requester_key,
+    )
+    extraction = await extract_lead_fields(
+        provider,
+        transcript=transcript,
+        model=settings.groq_extraction_model,
+    )
+    draft, field_errors, review_warnings = validate_extracted_draft(extraction)
+    return LeadVoiceExtractResponse(
+        transcript=transcript,
+        extracted_fields=draft,
+        field_errors=field_errors,
+        review_warnings=review_warnings,
+    )
+
+
+async def transcribe_lead_voice_upload(
+    upload: UploadFile,
+    provider: GroqProvider,
+    *,
+    requester_key: str,
+) -> str:
+    """Validate, transcribe and close transient audio for every voice mode."""
     await lead_voice_rate_limiter.enforce(
         requester_key,
         limit=settings.lead_voice_rate_limit_requests,
@@ -384,16 +410,4 @@ async def extract_lead_voice_draft(
     transcript = transcription.text.strip()
     if not transcript:
         raise SilentLeadAudioError
-
-    extraction = await extract_lead_fields(
-        provider,
-        transcript=transcript,
-        model=settings.groq_extraction_model,
-    )
-    draft, field_errors, review_warnings = validate_extracted_draft(extraction)
-    return LeadVoiceExtractResponse(
-        transcript=transcript,
-        extracted_fields=draft,
-        field_errors=field_errors,
-        review_warnings=review_warnings,
-    )
+    return transcript

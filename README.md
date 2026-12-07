@@ -102,6 +102,76 @@ uvicorn app.main:app --reload
 - ReDoc: http://127.0.0.1:8000/redoc
 - Health check: http://127.0.0.1:8000/health
 
+## Gmail receiver accounts
+
+Received mail uses the Gmail API with Google OAuth; it does not use IMAP and does
+not change DNS or MX records. Configure the existing central settings through
+environment values only:
+
+```dotenv
+GOOGLE_CLIENT_ID=
+GOOGLE_CLIENT_SECRET=
+GOOGLE_OAUTH_REDIRECT_URI=http://127.0.0.1:8000/api/integrations/google/gmail/oauth/callback
+```
+
+The callback value must exactly match an authorized redirect URI on a Google
+Cloud OAuth client of type **Web application**. Enable the Gmail API. While the
+OAuth consent screen is in Testing status, add each development mailbox as a
+Google OAuth test user. Production use of the restricted `gmail.readonly` scope
+can require Google OAuth app verification and, depending on data handling, a
+security assessment. Do not describe a deployment as approved until Google has
+actually approved it.
+
+The integration requests only:
+
+- `https://www.googleapis.com/auth/gmail.readonly`
+- `https://www.googleapis.com/auth/gmail.send`
+
+It requests offline access so a separately scheduled sync job can refresh the
+access token. Tokens use the existing `SMTP_CREDENTIAL_ENCRYPTION_KEY` Fernet
+key; back up that key and follow the existing rotation procedure. The browser
+never receives stored tokens.
+
+Receiver-account administration routes are under
+`/api/mail/receiver-accounts`; inbox routes are under
+`/api/messages/receive-mail`. The public provider callback is
+`GET /api/integrations/google/gmail/oauth/callback`. It accepts only Google's
+one-time `state` plus authorization result and does not accept a client return
+URL.
+
+Initial synchronization imports at most `GMAIL_INITIAL_SYNC_MESSAGE_CAP`
+messages from the most recent `GMAIL_INITIAL_SYNC_DAYS` days. The response
+reports whether that bounded import was capped. Later passes use Gmail history
+checkpoints; an expired Gmail history cursor triggers the same bounded resync.
+Provider `UNREAD` and CRM-local per-user read state are returned separately.
+Disconnecting an account stops sync and replies but preserves already
+synchronized history. There is no history-deletion endpoint in this release.
+
+Manual sync works through:
+
+```text
+POST /api/mail/receiver-accounts/{account_id}/sync
+```
+
+There is no in-process recurring scheduler. Run one bounded pass from a single
+external cron/Render Job process with:
+
+```powershell
+python -m app.commands.sync_gmail_receivers
+```
+
+To process only one account:
+
+```powershell
+python -m app.commands.sync_gmail_receivers --account-id <receiver-account-uuid>
+```
+
+Do not run a scheduler once per Uvicorn worker. Database leases serialize each
+receiver account. Replies require an `Idempotency-Key`; recovery is available at
+`GET /api/messages/receive-mail/reply-operations/recover` using the original
+`Idempotency-Key` header. A
+provider timeout is retained as `unknown` and is never automatically resent.
+
 ## Register a user
 
 `POST /api/auth/register`

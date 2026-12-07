@@ -1,10 +1,9 @@
 import uuid
 from datetime import datetime, timezone
 from enum import StrEnum
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.core.scheduling_timezone import InvalidSchedulingTimezoneError, validate_iana_timezone
 from app.schemas.lead_activity import LeadActivityChannel
 
 
@@ -12,6 +11,12 @@ def _utc_timestamp(value: datetime) -> datetime:
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError("Timestamp must include a timezone offset")
     return value.astimezone(timezone.utc)
+
+
+def _aware_timestamp(value: datetime) -> datetime:
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("Timestamp must include a timezone offset")
+    return value
 
 
 def _optional_text(value: object) -> object:
@@ -75,6 +80,8 @@ class BookingSource(StrEnum):
 class BookingStatus(StrEnum):
     SCHEDULED = "scheduled"
     CONFIRMED = "confirmed"
+    ATTENDED = "attended"
+    NO_SHOW = "no_show"
     CANCELLED = "cancelled"
     COMPLETED = "completed"
 
@@ -83,24 +90,26 @@ class BookingCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     scheduled_at: datetime
-    timezone: str
+    duration_minutes: int | None = Field(default=None, ge=5, le=1440)
+    timezone: str | None = None
     responsible_user_id: uuid.UUID
+    service_id: int | None = Field(default=None, ge=1)
     source: BookingSource = BookingSource.MANUAL
     status: BookingStatus = BookingStatus.SCHEDULED
     notes: str | None = Field(default=None, max_length=10_000)
 
-    _normalize_scheduled_at = field_validator("scheduled_at")(_utc_timestamp)
+    _normalize_scheduled_at = field_validator("scheduled_at")(_aware_timestamp)
     _normalize_notes = field_validator("notes", mode="before")(_optional_text)
 
     @field_validator("timezone")
     @classmethod
-    def validate_timezone(cls, value: str) -> str:
-        value = value.strip()
+    def validate_timezone(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         try:
-            ZoneInfo(value)
-        except ZoneInfoNotFoundError as exception:
-            raise ValueError("timezone must be a valid IANA timezone name") from exception
-        return value
+            return validate_iana_timezone(value)
+        except InvalidSchedulingTimezoneError as exception:
+            raise ValueError(str(exception)) from exception
 
     @field_validator("status")
     @classmethod
@@ -120,19 +129,20 @@ class BookingTransitionRequest(BaseModel):
 
 class BookingRescheduleRequest(BookingTransitionRequest):
     scheduled_at: datetime
-    timezone: str
+    timezone: str | None = None
+    duration_minutes: int | None = Field(default=None, ge=5, le=1440)
 
-    _normalize_scheduled_at = field_validator("scheduled_at")(_utc_timestamp)
+    _normalize_scheduled_at = field_validator("scheduled_at")(_aware_timestamp)
 
     @field_validator("timezone")
     @classmethod
-    def validate_timezone(cls, value: str) -> str:
-        value = value.strip()
+    def validate_timezone(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         try:
-            ZoneInfo(value)
-        except ZoneInfoNotFoundError as exception:
-            raise ValueError("timezone must be a valid IANA timezone name") from exception
-        return value
+            return validate_iana_timezone(value)
+        except InvalidSchedulingTimezoneError as exception:
+            raise ValueError(str(exception)) from exception
 
 
 class BookingData(BaseModel):
@@ -141,11 +151,26 @@ class BookingData(BaseModel):
     id: uuid.UUID
     lead_id: uuid.UUID
     scheduled_at: datetime
+    duration_minutes: int | None
+    ends_at: datetime | None
     timezone: str
     responsible_user_id: uuid.UUID
+    service_id: int | None
     source: BookingSource
     status: BookingStatus
     notes: str | None
+    origin_type: str | None
+    rebooked_from_booking_id: uuid.UUID | None
+    attended_at: datetime | None
+    attended_by: uuid.UUID | None
+    attendance_recorded_at: datetime | None
+    attendance_remarks: str | None
+    no_show_recorded_at: datetime | None
+    no_show_recorded_by: uuid.UUID | None
+    no_show_reason: str | None
+    cancelled_at: datetime | None
+    cancelled_by: uuid.UUID | None
+    cancellation_reason: str | None
     provider_verified: bool
     created_by: uuid.UUID
     created_at: datetime
@@ -153,9 +178,21 @@ class BookingData(BaseModel):
     updated_at: datetime
     row_version: int
 
-    @field_validator("scheduled_at", "created_at", "updated_at", mode="before")
+    @field_validator(
+        "scheduled_at",
+        "ends_at",
+        "attended_at",
+        "attendance_recorded_at",
+        "no_show_recorded_at",
+        "cancelled_at",
+        "created_at",
+        "updated_at",
+        mode="before",
+    )
     @classmethod
-    def expose_utc(cls, value: datetime) -> datetime:
+    def expose_utc(cls, value: datetime | None) -> datetime | None:
+        if value is None:
+            return None
         if value.tzinfo is None or value.utcoffset() is None:
             return value.replace(tzinfo=timezone.utc)
         return value.astimezone(timezone.utc)
@@ -188,14 +225,27 @@ class BookingEventData(BaseModel):
     new_status: BookingStatus
     previous_scheduled_at: datetime | None
     new_scheduled_at: datetime
+    previous_ends_at: datetime | None
+    new_ends_at: datetime | None
     previous_timezone: str | None
     new_timezone: str
+    previous_duration_minutes: int | None
+    new_duration_minutes: int | None
+    actual_at: datetime | None
+    reason: str | None
+    related_booking_id: uuid.UUID | None
     notes: str | None
     recorded_by: uuid.UUID
     recorded_at: datetime
 
     @field_validator(
-        "previous_scheduled_at", "new_scheduled_at", "recorded_at", mode="before"
+        "previous_scheduled_at",
+        "new_scheduled_at",
+        "previous_ends_at",
+        "new_ends_at",
+        "actual_at",
+        "recorded_at",
+        mode="before",
     )
     @classmethod
     def expose_utc(cls, value: datetime | None) -> datetime | None:

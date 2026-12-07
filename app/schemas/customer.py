@@ -285,6 +285,8 @@ class LeadConversionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     row_version: int = Field(ge=1)
+    source_booking_id: uuid.UUID | None = None
+    booking_row_version: int | None = Field(default=None, ge=1)
     purchased_service: str | None = Field(default=None, max_length=200)
     reference: str | None = Field(default=None, max_length=255)
     reason: str | None = Field(default=None, max_length=1000)
@@ -307,6 +309,10 @@ class LeadConversionRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_resolution(self) -> Self:
+        if (self.source_booking_id is None) != (self.booking_row_version is None):
+            raise ValueError(
+                "source_booking_id and booking_row_version must be provided together"
+            )
         if (
             self.duplicate_resolution == CustomerDuplicateResolution.LINK_EXISTING
             and self.existing_customer_id is None
@@ -330,7 +336,7 @@ class CustomerData(BaseModel):
     id: uuid.UUID
     first_name: str
     last_name: str
-    email: EmailStr
+    email: EmailStr | None
     designation: str | None
     country: str | None
     linkedin_url: str | None
@@ -397,6 +403,10 @@ class LeadConversionData(BaseModel):
     customer_id: uuid.UUID
     converted_at: datetime
     converted_by: uuid.UUID
+    source_booking_id: uuid.UUID | None = None
+    booking_service_id: int | None = None
+    booking_service_label: str | None = None
+    attended_at: datetime | None = None
     purchased_service: str | None
     reference: str | None
     reason: str | None
@@ -409,9 +419,11 @@ class LeadConversionData(BaseModel):
     source_consent_evidence: str | None
     source_consent_reference: str | None
 
-    @field_validator("converted_at", mode="before")
+    @field_validator("converted_at", "attended_at", mode="before")
     @classmethod
-    def expose_utc(cls, value: datetime) -> datetime:
+    def expose_utc(cls, value: datetime | None) -> datetime | None:
+        if value is None:
+            return None
         if value.tzinfo is None or value.utcoffset() is None:
             return value.replace(tzinfo=timezone.utc)
         return value.astimezone(timezone.utc)

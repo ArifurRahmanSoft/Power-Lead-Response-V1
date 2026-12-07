@@ -11,7 +11,11 @@ from app.core.config import settings
 from app.core.jwt import create_access_token
 from app.core.permissions import PermissionKey
 from app.main import app
-from app.models.lead import Lead
+from app.models.lead import Lead, LeadEvent
+from app.models.lead_booking import LeadBooking
+from app.models.lead_task import LeadTask
+from app.models.outbound_message import OutboundMessage
+from app.models.service import Service
 from app.models.membership import TenantMembership
 from app.models.role import Permission, Role, RolePermission
 from app.models.tenant import Tenant
@@ -25,7 +29,12 @@ from app.providers.groq import (
     GroqTranscription,
     get_groq_provider,
 )
-from app.schemas.lead_voice import GroqLeadExtraction
+from app.repositories.lead_dropdown_repository import LOOKUP_MODELS
+from app.schemas.lead_voice import (
+    CLINIC_PROVIDER_FIELDS,
+    GroqClinicLeadExtraction,
+    GroqLeadExtraction,
+)
 from app.utils.password import hash_password
 
 
@@ -35,6 +44,19 @@ def voice_extraction(**overrides: Any) -> dict[str, Any]:
     }
     payload.update(
         whatsapp_same_as_phone=False,
+        name_split_uncertain=False,
+        review_warnings=[],
+    )
+    payload.update(overrides)
+    return payload
+
+
+def clinic_voice_extraction(**overrides: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        field: None for field in GroqClinicLeadExtraction.model_fields
+    }
+    payload.update(
+        evidence={field: None for field in CLINIC_PROVIDER_FIELDS},
         name_split_uncertain=False,
         review_warnings=[],
     )
@@ -152,6 +174,7 @@ def post_voice(
     content: bytes = b"mock audio bytes",
     filename: str = "lead.webm",
     content_type: str = "audio/webm",
+    form: dict[str, str] | None = None,
 ):
     app.dependency_overrides[get_groq_provider] = lambda: provider
     try:
@@ -159,9 +182,86 @@ def post_voice(
             "/api/leads/voice-extract",
             headers=headers,
             files={"audio": (filename, content, content_type)},
+            data=form or {},
         )
     finally:
         app.dependency_overrides.pop(get_groq_provider, None)
+
+
+def clinic_voice_setup(
+    database_session: Session,
+    *,
+    can_assign: bool = True,
+) -> tuple[dict[str, str], Tenant, User, dict[str, object], Service]:
+    suffix = uuid.uuid4().hex[:10]
+    role = Role(
+        key=f"clinic-voice-role-{suffix}",
+        name=f"Clinic Voice Role {suffix}",
+        tenant_id=None,
+        is_system=True,
+    )
+    tenant = Tenant(name=f"Clinic Voice Tenant {suffix}", slug=f"clinic-voice-{suffix}")
+    user = User(
+        name="Synthetic Assignee",
+        login_id=f"clinic.voice.{suffix}",
+        email=f"clinic.voice.{suffix}@example.com",
+        password_hash=hash_password("voice-test-password"),
+    )
+    database_session.add_all([role, tenant, user])
+    database_session.flush()
+    for permission_key in (
+        PermissionKey.LEADS_CREATE,
+        *([PermissionKey.LEADS_ASSIGN] if can_assign else []),
+    ):
+        permission = Permission(
+            key=f"{permission_key.value}.{suffix}",
+            description=permission_key.value,
+        )
+        # Permission resolution uses the stored key. Reuse an existing key if
+        # another fixture already created it in this isolated database.
+        existing = database_session.scalar(
+            select(Permission).where(Permission.key == permission_key.value)
+        )
+        if existing is None:
+            permission.key = permission_key.value
+            database_session.add(permission)
+            database_session.flush()
+            existing = permission
+        database_session.add(RolePermission(role_id=role.id, permission_id=existing.id))
+    membership = TenantMembership(
+        tenant_id=tenant.id,
+        user_id=user.id,
+        role_id=role.id,
+        is_active=True,
+    )
+    database_session.add(membership)
+    options: dict[str, object] = {}
+    for group, model in LOOKUP_MODELS.items():
+        option = model(
+            code=f"{group}_synthetic",
+            label=f"{group.replace('_', ' ').title()} Synthetic",
+            sort_order=1,
+        )
+        database_session.add(option)
+        options[group] = option
+    service = Service(
+        tenant_id=tenant.id,
+        service_name="Synthetic TMS Consultation",
+        service_short_name="STMS",
+        status="active",
+        created_by=user.id,
+        updated_by=user.id,
+    )
+    database_session.add(service)
+    database_session.commit()
+    token = create_access_token(
+        user.id,
+        user.email,
+        scope="workspace",
+        tenant_id=tenant.id,
+        membership_id=membership.id,
+    )
+    return {"Authorization": f"Bearer {token}"}, tenant, user, options, service
 
 
 def test_voice_extract_bangla_mixed_leading_zero_and_missing_fields(
@@ -642,3 +742,388 @@ def test_voice_extract_local_rate_limit(
     second = post_voice(client, headers, provider)
     assert first.status_code == 200
     assert second.status_code == 429
+
+
+def test_clinic_voice_mode_resolves_workspace_values_without_mutation(
+    client: TestClient,
+    database_session: Session,
+) -> None:
+    headers, tenant, user, options, service = clinic_voice_setup(database_session)
+    transcript = (
+        "নাম আরিফুর রহমান, phone 01712345678, email arif@example.com, "
+        "phone call, service Synthetic TMS Consultation, language Preferred "
+        "Language Synthetic, owner Synthetic Assignee, received today, SMS permission no"
+    )
+    evidence = {field: None for field in CLINIC_PROVIDER_FIELDS}
+    evidence.update(
+        generic_full_name="নাম আরিফুর রহমান",
+        phone="phone 01712345678",
+        email="email arif@example.com",
+        contact_method="phone call",
+        preferred_language="Preferred Language Synthetic",
+        service_interest="Synthetic TMS Consultation",
+        assigned_owner="Synthetic Assignee",
+        received_at="received today",
+        okay_sms="SMS permission no",
+    )
+    provider = FakeGroqProvider(
+        transcript=transcript,
+        extraction=clinic_voice_extraction(
+            generic_full_name="আরিফুর রহমান",
+            phone="01712345678",
+            email="arif@example.com",
+            contact_method="phone call",
+            preferred_language=options["preferred_language"].label,
+            service_interest=service.service_name,
+            assigned_owner=user.name,
+            received_at="today",
+            okay_sms=False,
+            evidence=evidence,
+        ),
+    )
+
+    response = post_voice(
+        client,
+        headers,
+        provider,
+        form={
+            "mode": "clinic",
+            "reference_timestamp": "2026-11-22T12:30:00+06:00",
+            "timezone": "Asia/Dhaka",
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["mode"] == "clinic"
+    draft = body["extracted_fields"]
+    assert draft["first_name"] == "আরিফুর"
+    assert draft["last_name"] == "রহমান"
+    assert draft["phone"] == "01712345678"
+    assert draft["email"] == "arif@example.com"
+    assert draft["contact_method"] == "phone_call"
+    assert draft["preferred_language_id"] == options["preferred_language"].id
+    assert draft["service_interest_id"] == service.oid
+    assert draft["assigned_owner_id"] == str(user.id)
+    assert draft["received_at"] == "2026-11-22T12:30:00+06:00"
+    assert "follow_up_due" not in draft
+    assert "safety_flag_id" not in draft
+    assert "next_action_id" not in draft
+    # Explicit false consent/preference answers are proposals, not silently applied.
+    assert draft["okay_sms"] is None
+    confirmations = {item["field"]: item for item in body["confirmation_required"]}
+    assert confirmations["okay_sms"]["proposed_value"] is False
+    assert provider.json_schema["additionalProperties"] is False
+    assert "tenant_id" not in provider.json_schema["properties"]
+    assert database_session.scalar(select(func.count(Lead.id))) == 0
+    assert database_session.scalar(select(func.count(LeadEvent.id))) == 0
+    assert database_session.scalar(select(func.count(LeadTask.id))) == 0
+    assert database_session.scalar(select(func.count(LeadBooking.id))) == 0
+    assert database_session.scalar(select(func.count(OutboundMessage.id))) == 0
+
+
+def test_clinic_voice_explicit_names_precede_generic_and_missing_booleans_stay_null(
+    client: TestClient,
+    database_session: Session,
+) -> None:
+    headers, _, _, _, _ = clinic_voice_setup(database_session)
+    provider = FakeGroqProvider(
+        transcript=(
+            "first name Arifur Rahman, last name Parvez, full name Different Person"
+        ),
+        extraction=clinic_voice_extraction(
+            explicit_first_name="Arifur Rahman",
+            explicit_last_name="Parvez",
+            generic_full_name="Different Person",
+        ),
+    )
+
+    response = post_voice(client, headers, provider, form={"mode": "clinic"})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["extracted_fields"]["first_name"] == "Arifur Rahman"
+    assert body["extracted_fields"]["last_name"] == "Parvez"
+    assert body["extracted_fields"]["okay_sms"] is None
+    assert body["extracted_fields"]["patient_referral_consent"] is None
+    assert not {
+        "okay_sms",
+        "patient_referral_consent",
+    }.intersection(item["field"] for item in body["confirmation_required"])
+    assert any("conflict with the generic full name" in item for item in body["review_warnings"])
+
+
+def test_clinic_voice_keeps_phone_and_whatsapp_separate_and_supports_explicit_copy(
+    client: TestClient,
+    database_session: Session,
+) -> None:
+    headers, _, _, _, _ = clinic_voice_setup(database_session)
+    separate_evidence = {field: None for field in CLINIC_PROVIDER_FIELDS}
+    separate_evidence.update(
+        phone="mobile +12025550125",
+        whatsapp_number="WhatsApp +14155552671",
+    )
+    separate = post_voice(
+        client,
+        headers,
+        FakeGroqProvider(
+            transcript="mobile +12025550125, WhatsApp +14155552671",
+            extraction=clinic_voice_extraction(
+                phone="+12025550125",
+                whatsapp_number="+14155552671",
+                evidence=separate_evidence,
+            ),
+        ),
+        form={"mode": "clinic"},
+    )
+    assert separate.status_code == 200, separate.text
+    assert separate.json()["extracted_fields"]["phone"] == "+12025550125"
+    assert separate.json()["extracted_fields"]["whatsapp_number"] == "+14155552671"
+    assert "preferred_name" not in separate.json()["extracted_fields"]
+
+    unlabeled = post_voice(
+        client,
+        headers,
+        FakeGroqProvider(
+            transcript="+12025550125",
+            extraction=clinic_voice_extraction(
+                phone="+12025550125",
+                whatsapp_number="+12025550125",
+            ),
+        ),
+        form={"mode": "clinic"},
+    )
+    assert unlabeled.status_code == 200
+    assert unlabeled.json()["extracted_fields"]["phone"] == "+12025550125"
+    assert unlabeled.json()["extracted_fields"]["whatsapp_number"] is None
+    assert any(
+        item["code"] == "unlabeled_duplicate_number"
+        for item in unlabeled.json()["unresolved_issues"]
+    )
+
+    copy_evidence = {field: None for field in CLINIC_PROVIDER_FIELDS}
+    copy_evidence.update(
+        phone="mobile +12025550125",
+        whatsapp_same_as_phone="WhatsApp same as mobile",
+    )
+    copied = post_voice(
+        client,
+        headers,
+        FakeGroqProvider(
+            transcript="mobile +12025550125, WhatsApp same as mobile",
+            extraction=clinic_voice_extraction(
+                phone="+12025550125",
+                whatsapp_same_as_phone=True,
+                evidence=copy_evidence,
+            ),
+        ),
+        form={"mode": "clinic"},
+    )
+    assert copied.status_code == 200, copied.text
+    assert copied.json()["extracted_fields"]["phone"] == "+12025550125"
+    assert copied.json()["extracted_fields"]["whatsapp_number"] == "+12025550125"
+    provenance = {
+        item["field"]: item for item in copied.json()["field_provenance"]
+    }
+    assert provenance["whatsapp_number"]["evidence"] == "WhatsApp same as mobile"
+
+    missing = post_voice(
+        client,
+        headers,
+        FakeGroqProvider(
+            transcript="WhatsApp same as mobile",
+            extraction=clinic_voice_extraction(whatsapp_same_as_phone=True),
+        ),
+        form={"mode": "clinic"},
+    )
+    assert missing.status_code == 200
+    assert missing.json()["extracted_fields"]["whatsapp_number"] is None
+    assert any(
+        item["field"] == "whatsapp_number"
+        and item["code"] == "missing_mobile_for_whatsapp_copy"
+        for item in missing.json()["unresolved_issues"]
+    )
+
+
+def test_clinic_voice_scheduling_is_review_only_and_provider_warning_is_sanitized(
+    client: TestClient,
+    database_session: Session,
+) -> None:
+    headers, _, _, _, _ = clinic_voice_setup(database_session)
+    evidence = {field: None for field in CLINIC_PROVIDER_FIELDS}
+    evidence["scheduling_instruction_detected"] = "book a follow-up appointment"
+    provider = FakeGroqProvider(
+        transcript="Please book a follow-up appointment tomorrow at 10",
+        extraction=clinic_voice_extraction(
+            scheduling_instruction_detected=True,
+            evidence=evidence,
+            review_warnings=["Please book a follow-up appointment tomorrow at 10"],
+        ),
+    )
+
+    response = post_voice(client, headers, provider, form={"mode": "clinic"})
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert "immediate_action" not in body["extracted_fields"]
+    assert body["review_warnings"] == [
+        "Review the extracted clinic draft; one or more dictated values were uncertain.",
+        "Spoken follow-up or appointment instructions were not applied; select and confirm Immediate action manually.",
+    ]
+    assert all("tomorrow at 10" not in warning for warning in body["review_warnings"])
+    assert database_session.scalar(select(func.count(Lead.id))) == 0
+    assert database_session.scalar(select(func.count(LeadEvent.id))) == 0
+    assert database_session.scalar(select(func.count(LeadTask.id))) == 0
+    assert database_session.scalar(select(func.count(LeadBooking.id))) == 0
+    assert database_session.scalar(select(func.count(OutboundMessage.id))) == 0
+
+
+def test_clinic_voice_reports_ambiguous_lookup_service_and_assignee(
+    client: TestClient,
+    database_session: Session,
+) -> None:
+    headers, tenant, user, options, service = clinic_voice_setup(database_session)
+    concern_model = LOOKUP_MODELS["primary_concern"]
+    duplicate_option = concern_model(
+        code="second_primary_concern",
+        label=options["primary_concern"].label,
+        sort_order=2,
+    )
+    duplicate_user = User(
+        name=user.name,
+        login_id=f"duplicate.{uuid.uuid4().hex[:8]}",
+        email=f"duplicate.{uuid.uuid4().hex[:8]}@example.com",
+        password_hash=hash_password("voice-test-password"),
+    )
+    database_session.add_all([duplicate_option, duplicate_user])
+    database_session.flush()
+    membership = database_session.scalar(
+        select(TenantMembership).where(TenantMembership.user_id == user.id)
+    )
+    database_session.add(
+        TenantMembership(
+            tenant_id=tenant.id,
+            user_id=duplicate_user.id,
+            role_id=membership.role_id,
+            is_active=True,
+        )
+    )
+    other_tenant = Tenant(name="Other Voice Workspace", slug=f"other-{uuid.uuid4().hex[:8]}")
+    database_session.add(other_tenant)
+    database_session.flush()
+    other_service = Service(
+        tenant_id=other_tenant.id,
+        service_name="Other Tenant Service",
+        service_short_name="OTS",
+        status="active",
+        created_by=user.id,
+        updated_by=user.id,
+    )
+    database_session.add(other_service)
+    database_session.commit()
+    provider = FakeGroqProvider(
+        transcript="primary concern synthetic, owner Synthetic Assignee, Other Tenant Service",
+        extraction=clinic_voice_extraction(
+            primary_concern=options["primary_concern"].label,
+            assigned_owner=user.name,
+            service_interest=other_service.service_name,
+        ),
+    )
+
+    response = post_voice(client, headers, provider, form={"mode": "clinic"})
+
+    assert response.status_code == 200
+    issues = {item["field"]: item["code"] for item in response.json()["unresolved_issues"]}
+    assert issues["primary_concern_id"] == "ambiguous_lookup"
+    assert issues["assigned_owner_id"] == "ambiguous_assignee"
+    assert issues["service_interest_id"] == "unmatched_service"
+    assert response.json()["extracted_fields"]["service_interest_id"] is None
+
+
+def test_clinic_voice_assignee_requires_assign_permission_and_mode_requires_create(
+    client: TestClient,
+    database_session: Session,
+) -> None:
+    create_headers, _, user, _, _ = clinic_voice_setup(database_session, can_assign=False)
+    provider = FakeGroqProvider(
+        transcript="assign Synthetic Assignee",
+        extraction=clinic_voice_extraction(assigned_owner=user.name),
+    )
+    allowed = post_voice(client, create_headers, provider, form={"mode": "clinic"})
+    assert allowed.status_code == 200
+    assert allowed.json()["unresolved_issues"][0]["code"] == "assignee_permission_required"
+    assert allowed.json()["extracted_fields"]["assigned_owner_id"] is None
+
+    view_headers = authenticated_headers(
+        database_session, permission_key=PermissionKey.LEADS_VIEW
+    )
+    denied_provider = FakeGroqProvider(extraction=clinic_voice_extraction())
+    denied = post_voice(client, view_headers, denied_provider, form={"mode": "clinic"})
+    assert denied.status_code == 403
+    assert denied_provider.transcription_calls == 0
+
+
+@pytest.mark.parametrize(
+    ("form", "candidate", "expected_code"),
+    [
+        ({"mode": "clinic"}, "tomorrow at 10", "ambiguous_datetime"),
+        (
+            {
+                "mode": "clinic",
+                "reference_timestamp": "2026-11-22T12:30:00+06:00",
+                "timezone": "Asia/Dhaka",
+            },
+            "11/23",
+            "ambiguous_datetime",
+        ),
+    ],
+)
+def test_clinic_voice_leaves_ambiguous_dates_unresolved(
+    client: TestClient,
+    database_session: Session,
+    form: dict[str, str],
+    candidate: str,
+    expected_code: str,
+) -> None:
+    headers, _, _, _, _ = clinic_voice_setup(database_session)
+    provider = FakeGroqProvider(
+        transcript=f"received {candidate}",
+        extraction=clinic_voice_extraction(received_at=candidate),
+    )
+
+    response = post_voice(client, headers, provider, form=form)
+
+    assert response.status_code == 200
+    assert response.json()["extracted_fields"]["received_at"] is None
+    issue = next(
+        item for item in response.json()["unresolved_issues"] if item["field"] == "received_at"
+    )
+    assert issue["code"] == expected_code
+
+
+def test_clinic_voice_rejects_invalid_context_and_malformed_output_without_provider_leaks(
+    client: TestClient,
+    database_session: Session,
+) -> None:
+    headers, _, _, _, _ = clinic_voice_setup(database_session)
+    untouched_provider = FakeGroqProvider(extraction=clinic_voice_extraction())
+    invalid_context = post_voice(
+        client,
+        headers,
+        untouched_provider,
+        form={
+            "mode": "clinic",
+            "reference_timestamp": "2026-11-22T12:30:00+06:00",
+            "timezone": "Not/AZone",
+        },
+    )
+    assert invalid_context.status_code == 422
+    assert untouched_provider.transcription_calls == 0
+
+    malformed_provider = FakeGroqProvider(extraction={"unexpected": "value"})
+    malformed = post_voice(
+        client, headers, malformed_provider, form={"mode": "clinic"}
+    )
+    assert malformed.status_code == 502
+    assert "Groq" not in malformed.text
+    assert database_session.scalar(select(func.count(Lead.id))) == 0

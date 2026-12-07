@@ -91,8 +91,10 @@ def create_manual_lead_activity(
     payload: LeadActivityCreateRequest,
     *,
     commit: bool = True,
+    lead_access_validated: bool = False,
 ) -> LeadActivity:
-    get_lead_for_context(database_session, context, lead_id)
+    if not lead_access_validated:
+        get_lead_for_context(database_session, context, lead_id)
     _validate_performer(database_session, context, payload.performed_by)
     if payload.related_activity_id is not None:
         related = get_activity(

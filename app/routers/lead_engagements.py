@@ -6,6 +6,10 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.permissions import PermissionKey
+from app.core.scheduling_timezone import (
+    ClinicTimezoneNotConfiguredError,
+    SchedulingTimezoneOffsetMismatchError,
+)
 from app.core.security import WorkspaceContext, require_permission
 from app.schemas.lead_engagement import (
     BookingCreateRequest,
@@ -43,6 +47,22 @@ router = APIRouter()
 
 
 def _raise_engagement_error(exception: Exception) -> None:
+    if isinstance(exception, ClinicTimezoneNotConfiguredError):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "clinic_timezone_not_configured",
+                "message": "Configure the workspace clinic timezone before scheduling",
+            },
+        ) from exception
+    if isinstance(exception, SchedulingTimezoneOffsetMismatchError):
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "scheduling_timezone_offset_mismatch",
+                "message": str(exception),
+            },
+        ) from exception
     if isinstance(exception, (LeadEngagementNotFoundError, LeadNotFoundError)):
         raise HTTPException(status_code=404, detail="Lead or booking not found") from exception
     if isinstance(exception, LeadEngagementConflictError):

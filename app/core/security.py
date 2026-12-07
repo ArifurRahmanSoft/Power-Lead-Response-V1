@@ -143,6 +143,24 @@ def require_permission(
     return dependency
 
 
+def require_any_permission(
+    *permissions: PermissionKey,
+) -> Callable[..., WorkspaceContext]:
+    required = frozenset(permission.value for permission in permissions)
+
+    def dependency(
+        context: Annotated[WorkspaceContext, Depends(get_workspace_context)],
+    ) -> WorkspaceContext:
+        if not required.intersection(context.permissions):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Insufficient workspace permission",
+            )
+        return context
+
+    return dependency
+
+
 def require_workspace_permission(
     permission: PermissionKey,
 ) -> Callable[..., WorkspaceContext]:

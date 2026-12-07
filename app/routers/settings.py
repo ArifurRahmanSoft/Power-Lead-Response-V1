@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.permissions import PermissionKey
-from app.core.security import WorkspaceContext, require_permission
+from app.core.security import WorkspaceContext, get_workspace_context, require_permission
 from app.models.role import Role
 from app.repositories.settings_repository import SettingsUserRecord
 from app.schemas.menu_permission import (
@@ -35,6 +35,20 @@ from app.schemas.settings_user import (
     UserSetupListResponse,
     UserSetupResponse,
     UserSetupUpdateRequest,
+)
+from app.schemas.workspace_timezone import (
+    WorkspaceClinicTimezoneData,
+    WorkspaceClinicTimezoneResponse,
+    WorkspaceClinicTimezoneUpdateRequest,
+    WorkspaceTimezoneOption,
+    WorkspaceTimezoneOptionsData,
+    WorkspaceTimezoneOptionsResponse,
+)
+from app.schemas.clinic_intake import (
+    ClinicIntakeWorkspaceSettingData,
+    ClinicIntakeWorkspaceFeatureResponse,
+    ClinicIntakeWorkspaceSettingRequest,
+    ClinicIntakeWorkspaceSettingResponse,
 )
 from app.services.menu_permission_service import (
     InvalidPermissionSetError,
@@ -67,8 +81,22 @@ from app.services.settings_user_service import (
     revoke_settings_user,
     update_settings_user,
 )
+from app.services.workspace_configuration_service import (
+    WorkspaceSettingsConflictError,
+    get_timezone_options,
+    set_clinic_intake_enabled,
+    update_clinic_timezone,
+)
 
 router = APIRouter()
+
+
+def _clinic_timezone_data(tenant) -> WorkspaceClinicTimezoneData:
+    return WorkspaceClinicTimezoneData(
+        timezone=tenant.clinic_timezone,
+        configured=tenant.clinic_timezone is not None,
+        row_version=tenant.settings_row_version,
+    )
 
 
 def _role_data(role: Role) -> RoleData:
@@ -108,6 +136,109 @@ def _raise_user_service_error(exception: Exception) -> None:
     if isinstance(exception, (PermissionEscalationError, SelfEscalationError)):
         raise HTTPException(status_code=403, detail="Role assignment exceeds your authorization") from exception
     raise exception
+
+
+@router.get(
+    "/workspace/features",
+    response_model=ClinicIntakeWorkspaceFeatureResponse,
+)
+def read_workspace_features(
+    context: Annotated[WorkspaceContext, Depends(get_workspace_context)],
+) -> ClinicIntakeWorkspaceFeatureResponse:
+    return ClinicIntakeWorkspaceFeatureResponse(
+        data=ClinicIntakeWorkspaceSettingData(
+            clinic_intake_enabled=context.tenant.clinic_intake_enabled
+        )
+    )
+
+
+@router.get(
+    "/workspace/clinic-timezone",
+    response_model=WorkspaceClinicTimezoneResponse,
+)
+def read_workspace_clinic_timezone(
+    context: Annotated[WorkspaceContext, Depends(get_workspace_context)],
+) -> WorkspaceClinicTimezoneResponse:
+    return WorkspaceClinicTimezoneResponse(data=_clinic_timezone_data(context.tenant))
+
+
+@router.put(
+    "/workspace/clinic-timezone",
+    response_model=WorkspaceClinicTimezoneResponse,
+)
+def configure_workspace_clinic_timezone(
+    payload: WorkspaceClinicTimezoneUpdateRequest,
+    context: Annotated[
+        WorkspaceContext,
+        Depends(require_permission(PermissionKey.TENANT_SETTINGS_MANAGE)),
+    ],
+    database_session: Annotated[Session, Depends(get_db)],
+) -> WorkspaceClinicTimezoneResponse:
+    try:
+        tenant = update_clinic_timezone(
+            database_session,
+            context,
+            timezone_name=payload.timezone,
+            row_version=payload.row_version,
+        )
+    except WorkspaceSettingsConflictError as exception:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "workspace_settings_conflict",
+                "message": "Workspace settings were modified by another request",
+            },
+        ) from exception
+    return WorkspaceClinicTimezoneResponse(
+        message="Clinic timezone updated",
+        data=_clinic_timezone_data(tenant),
+    )
+
+
+@router.get(
+    "/workspace/timezone-options",
+    response_model=WorkspaceTimezoneOptionsResponse,
+)
+def list_workspace_timezone_options(
+    context: Annotated[WorkspaceContext, Depends(get_workspace_context)],
+    page: Annotated[int, Query(ge=1)] = 1,
+    size: Annotated[int, Query(ge=1, le=100)] = 50,
+    search: Annotated[str | None, Query(max_length=100)] = None,
+) -> WorkspaceTimezoneOptionsResponse:
+    del context
+    items, total = get_timezone_options(page=page, size=size, search=search)
+    return WorkspaceTimezoneOptionsResponse(
+        data=WorkspaceTimezoneOptionsData(
+            items=[WorkspaceTimezoneOption(value=item, label=item) for item in items],
+            page=page,
+            size=size,
+            total=total,
+        )
+    )
+
+
+@router.put(
+    "/workspace/clinic-intake",
+    response_model=ClinicIntakeWorkspaceSettingResponse,
+    deprecated=True,
+)
+def configure_workspace_clinic_intake(
+    payload: ClinicIntakeWorkspaceSettingRequest,
+    context: Annotated[
+        WorkspaceContext,
+        Depends(require_permission(PermissionKey.TENANT_SETTINGS_MANAGE)),
+    ],
+    database_session: Annotated[Session, Depends(get_db)],
+) -> ClinicIntakeWorkspaceSettingResponse:
+    enabled = set_clinic_intake_enabled(
+        database_session,
+        context,
+        enabled=payload.enabled,
+    )
+    return ClinicIntakeWorkspaceSettingResponse(
+        message="Clinic intake setting updated",
+        data=ClinicIntakeWorkspaceSettingData(clinic_intake_enabled=enabled),
+    )
 
 
 @router.get("/roles", response_model=RoleListResponse)
@@ -204,7 +335,7 @@ def menu_catalog(
                 key=menu.key,
                 label=menu.label,
                 actions=list(menu.actions),
-                permission_keys=[f"{menu.key}.{action}" for action in menu.actions],
+                permission_keys=list(menu.resolved_permission_keys()),
             )
             for menu in get_menu_catalog()
         ],

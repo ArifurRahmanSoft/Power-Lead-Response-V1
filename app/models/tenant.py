@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, String, Uuid, func, text
+from sqlalchemy import Boolean, DateTime, Integer, String, Uuid, func, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -22,6 +22,19 @@ class Tenant(Base):
         nullable=False,
         default=True,
         server_default=text("true"),
+    )
+    clinic_intake_enabled: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+    )
+    clinic_timezone: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    settings_row_version: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=1,
+        server_default=text("1"),
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

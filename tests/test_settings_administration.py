@@ -42,7 +42,7 @@ def seed_authorization(database_session: Session) -> tuple[dict[RoleKey, Role], 
 
 
 def create_tenant(database_session: Session, slug: str) -> Tenant:
-    tenant = Tenant(name=slug.title(), slug=slug)
+    tenant = Tenant(name=slug.title(), slug=slug, clinic_timezone="UTC")
     database_session.add(tenant)
     database_session.commit()
     database_session.refresh(tenant)

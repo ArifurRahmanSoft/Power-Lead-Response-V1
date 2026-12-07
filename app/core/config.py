@@ -43,6 +43,19 @@ class Settings(BaseSettings):
     smtp_max_concurrent_operations: int = Field(default=5, ge=1, le=50)
     smtp_test_email_rate_limit_requests: int = Field(default=5, ge=1, le=50)
     smtp_test_email_rate_limit_window_seconds: int = Field(default=300, ge=1, le=3600)
+    google_client_id: str | None = None
+    google_client_secret: SecretStr | None = None
+    google_oauth_redirect_uri: str | None = None
+    gmail_oauth_state_expire_minutes: int = Field(default=10, ge=5, le=30)
+    gmail_request_timeout_seconds: float = Field(default=20.0, ge=1.0, le=120.0)
+    gmail_initial_sync_days: int = Field(default=30, ge=1, le=365)
+    gmail_initial_sync_message_cap: int = Field(default=500, ge=1, le=5000)
+    gmail_sync_page_size: int = Field(default=100, ge=1, le=500)
+    gmail_sync_lease_seconds: int = Field(default=300, ge=30, le=1800)
+    gmail_manual_sync_rate_limit_requests: int = Field(default=6, ge=1, le=60)
+    gmail_manual_sync_rate_limit_window_seconds: int = Field(default=60, ge=1, le=3600)
+    gmail_attachment_max_bytes: int = Field(default=10 * 1024 * 1024, ge=1024, le=25 * 1024 * 1024)
+    gmail_body_max_bytes: int = Field(default=2 * 1024 * 1024, ge=1024, le=10 * 1024 * 1024)
     object_storage_bucket: str | None = None
     object_storage_region: str = "us-east-1"
     object_storage_endpoint_url: str | None = None
@@ -159,6 +172,16 @@ class Settings(BaseSettings):
     def whatsapp_webhook_base_url(self) -> str | None:
         value = (self.twilio_whatsapp_webhook_base_url or "").strip().rstrip("/")
         return value or None
+
+    @property
+    def google_oauth_configured(self) -> bool:
+        secret = self.google_client_secret
+        return bool(
+            (self.google_client_id or "").strip()
+            and secret is not None
+            and secret.get_secret_value().strip()
+            and (self.google_oauth_redirect_uri or "").strip()
+        )
 
 
 @lru_cache

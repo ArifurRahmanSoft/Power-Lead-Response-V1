@@ -72,8 +72,19 @@ class PermissionKey(StrEnum):
     MAIL_TEMPLATES_VIEW = "mail.templates.view"
     MAIL_TEMPLATES_MANAGE = "mail.templates.manage"
     MAIL_TEMPLATES_APPROVE = "mail.templates.approve"
+    MAIL_RECEIVERS_VIEW = "mail.receivers.view"
+    MAIL_RECEIVERS_MANAGE = "mail.receivers.manage"
+    MAIL_INBOX_VIEW = "mail.inbox.view"
+    MAIL_INBOX_REPLY = "mail.inbox.reply"
+    MAIL_INBOX_SYNC = "mail.inbox.sync"
     MESSAGES_VIEW = "messages.view"
     MESSAGES_SEND = "messages.send"
+    SERVICES_VIEW = "services.view"
+    SERVICES_CREATE = "services.create"
+    SERVICES_UPDATE = "services.update"
+    SERVICES_DELETE = "services.delete"
+    REPORTS_VIEW = "reports.view"
+    REPORTS_EXPORT = "reports.export"
 
 
 ROLE_PERMISSIONS: dict[RoleKey, frozenset[PermissionKey]] = {

@@ -279,7 +279,7 @@ def create_bulk_preview(
 
     email_groups: dict[str, list[Lead]] = defaultdict(list)
     for _, lead in selected:
-        if lead is None:
+        if lead is None or not lead.email:
             continue
         email_groups[lead.email.strip().casefold()].append(lead)
     conflict_ids = {lead.id for group in email_groups.values() if len(group) > 1 for lead in group}
@@ -292,7 +292,7 @@ def create_bulk_preview(
             requested_lead_id=requested_lead_id,
             lead_id=lead.id if lead else None,
             ordinal=ordinal,
-            recipient_email=lead.email.lower() if lead else None,
+            recipient_email=lead.email.lower() if lead and lead.email else None,
             preview_status="blocked",
             warnings=_stage_warnings(session, lead, payload.contact_stage.value) if lead else [],
         )
@@ -300,6 +300,10 @@ def create_bulk_preview(
         if lead is None:
             recipient.exclusion_code = "not_accessible"
             recipient.exclusion_reason = "Lead was not found or is outside your authorized scope"
+            blocked += 1
+        elif not lead.email:
+            recipient.exclusion_code = "missing_email"
+            recipient.exclusion_reason = "Lead has no email address"
             blocked += 1
         elif lead.id in conflict_ids:
             recipient.preview_status = "conflict"

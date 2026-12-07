@@ -104,6 +104,13 @@ def add_booking_event(
     new_timezone: str,
     notes: str | None,
     recorded_by: uuid.UUID,
+    previous_duration_minutes: int | None = None,
+    new_duration_minutes: int | None = None,
+    actual_at: datetime | None = None,
+    reason: str | None = None,
+    related_booking_id: uuid.UUID | None = None,
+    previous_ends_at: datetime | None = None,
+    new_ends_at: datetime | None = None,
 ) -> LeadBookingEvent:
     event = LeadBookingEvent(
         tenant_id=booking.tenant_id,
@@ -114,9 +121,16 @@ def add_booking_event(
         new_status=new_status,
         previous_scheduled_at=previous_scheduled_at,
         new_scheduled_at=new_scheduled_at,
+        previous_ends_at=previous_ends_at,
+        new_ends_at=new_ends_at,
         previous_timezone=previous_timezone,
         new_timezone=new_timezone,
         notes=notes,
+        previous_duration_minutes=previous_duration_minutes,
+        new_duration_minutes=new_duration_minutes,
+        actual_at=actual_at,
+        reason=reason,
+        related_booking_id=related_booking_id,
         recorded_by=recorded_by,
     )
     database_session.add(event)

@@ -1,10 +1,14 @@
 import uuid
-from datetime import datetime, time, timezone
-from zoneinfo import ZoneInfo
+from datetime import datetime, timezone
 
 from sqlalchemy.orm import Session
 
 from app.core.permissions import PermissionKey, RoleKey
+from app.core.scheduling_timezone import (
+    clinic_local_day_bounds,
+    normalize_scheduled_instant,
+    resolve_scheduling_timezone,
+)
 from app.core.security import WorkspaceContext
 from app.models.lead_task import LeadTask
 from app.repositories.lead_activity_repository import get_activity
@@ -26,7 +30,7 @@ from app.schemas.lead_task import (
     LeadTaskUpdateRequest,
 )
 from app.services.lead_activity_service import create_manual_lead_activity
-from app.services.lead_service import get_lead_for_context
+from app.services.lead_service import LeadScopeError, get_lead_for_context
 
 
 CONTACT_ACTIVITY_TYPES = frozenset(
@@ -123,18 +127,25 @@ def _get_task_for_context(
     )
     if task is None:
         raise LeadTaskNotFoundError
-    get_lead_for_context(database_session, context, task.lead_id)
+    try:
+        get_lead_for_context(database_session, context, task.lead_id)
+    except LeadScopeError:
+        # A direct task assignment grants limited task access without changing
+        # Lead ownership or granting the full Lead detail contract.
+        if task.assigned_user_id != context.user.id:
+            raise
     if write and _is_staff(context) and task.assigned_user_id != context.user.id:
         raise LeadTaskPermissionError
     return task
 
 
-def create_lead_task(
+def add_lead_task(
     database_session: Session,
     context: WorkspaceContext,
     lead_id: uuid.UUID,
     payload: LeadTaskCreateRequest,
 ) -> LeadTask:
+    """Validate and add a task to the caller's current transaction."""
     get_lead_for_context(database_session, context, lead_id)
     _validate_assignment(database_session, context, payload.assigned_user_id)
     if payload.related_activity_id is not None:
@@ -145,10 +156,20 @@ def create_lead_task(
             activity_id=payload.related_activity_id,
             contact_required=payload.task_type in CONTACT_TASK_TYPES,
         )
+    task_values = payload.model_dump(mode="python")
+    explicit_timezone = task_values.pop("timezone", None)
+    effective_timezone = resolve_scheduling_timezone(
+        context.tenant.clinic_timezone,
+        explicit_timezone,
+    )
+    task_values["due_at"] = normalize_scheduled_instant(
+        task_values["due_at"], effective_timezone
+    )
     task = LeadTask(
         tenant_id=context.tenant.id,
         lead_id=lead_id,
-        **payload.model_dump(mode="python"),
+        **task_values,
+        timezone=effective_timezone,
         status=LeadTaskStatus.PENDING.value,
         created_by=context.user.id,
         updated_by=context.user.id,
@@ -167,6 +188,16 @@ def create_lead_task(
             "assigned_user_id": str(task.assigned_user_id),
         },
     )
+    return task
+
+
+def create_lead_task(
+    database_session: Session,
+    context: WorkspaceContext,
+    lead_id: uuid.UUID,
+    payload: LeadTaskCreateRequest,
+) -> LeadTask:
+    task = add_lead_task(database_session, context, lead_id, payload)
     database_session.commit()
     database_session.refresh(task)
     return task
@@ -186,16 +217,14 @@ def get_lead_tasks(
     today_start_utc = None
     tomorrow_start_utc = None
     if filters.due_today:
-        zone = ZoneInfo(filters.timezone_name)
-        local_today = now_utc.astimezone(zone).date()
-        today_start_utc = datetime.combine(local_today, time.min, zone).astimezone(
-            timezone.utc
+        effective_timezone = resolve_scheduling_timezone(
+            context.tenant.clinic_timezone,
+            filters.timezone_name,
         )
-        tomorrow_start_utc = datetime.combine(
-            local_today.fromordinal(local_today.toordinal() + 1),
-            time.min,
-            zone,
-        ).astimezone(timezone.utc)
+        today_start_utc, tomorrow_start_utc = clinic_local_day_bounds(
+            now_utc,
+            effective_timezone,
+        )
     return list_tasks(
         database_session,
         tenant_id=context.tenant.id,
@@ -256,6 +285,16 @@ def update_lead_task(
                 item.value for item in CONTACT_TASK_TYPES
             },
         )
+    if "due_at" in changes:
+        changes["timezone"] = resolve_scheduling_timezone(
+            context.tenant.clinic_timezone,
+            changes.get("timezone"),
+        )
+        changes["due_at"] = normalize_scheduled_instant(
+            changes["due_at"], changes["timezone"]
+        )
+    else:
+        changes.pop("timezone", None)
     changes["updated_by"] = context.user.id
     changes["updated_at"] = datetime.now(timezone.utc)
     if not update_task_versioned(database_session, task, expected_version, changes):
@@ -325,6 +364,8 @@ def complete_lead_task(
     context: WorkspaceContext,
     task_id: uuid.UUID,
     payload: LeadTaskCompleteRequest,
+    *,
+    commit: bool = True,
 ) -> LeadTask:
     task = _get_task_for_context(
         database_session, context, task_id, for_update=True, write=True
@@ -396,5 +437,16 @@ def complete_lead_task(
             ),
         },
     )
-    database_session.commit()
-    return _updated_task(database_session, context, task.id)
+    if commit:
+        database_session.commit()
+        return _updated_task(database_session, context, task.id)
+    database_session.flush()
+    database_session.expire(task)
+    refreshed = get_task(
+        database_session,
+        tenant_id=context.tenant.id,
+        task_id=task.id,
+    )
+    if refreshed is None:
+        raise LeadTaskNotFoundError
+    return refreshed

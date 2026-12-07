@@ -76,6 +76,8 @@ def _lead_values(lead: Lead) -> dict[str, object]:
 def _resolve_context(session: Session, context: WorkspaceContext, payload: OutboundPreviewRequest) -> ResolvedContext:
     if payload.context_type.value == "lead":
         lead = get_lead_for_context(session, context, payload.context_id)
+        if not lead.email:
+            raise OutboundMessageEligibilityError("Lead has no email address")
         return ResolvedContext(lead, None, lead.email.lower(), _lead_values(lead))
     customer = get_customer(
         session,

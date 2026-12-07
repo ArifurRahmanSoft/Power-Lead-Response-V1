@@ -2,10 +2,9 @@ import uuid
 from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Self
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.core.scheduling_timezone import InvalidSchedulingTimezoneError, validate_iana_timezone
 from app.schemas.lead_activity import LeadActivityCreateRequest
 
 
@@ -39,6 +38,14 @@ class LeadTaskStatus(StrEnum):
     CANCELLED = "cancelled"
 
 
+class LeadTaskContactMethod(StrEnum):
+    PHONE_CALL = "phone_call"
+    TEXT_MESSAGE = "text_message"
+    EMAIL = "email"
+    WHATSAPP = "whatsapp"
+    OTHER = "other"
+
+
 def _clean_required(value: object) -> object:
     if isinstance(value, str):
         value = " ".join(value.strip().split())
@@ -54,7 +61,9 @@ def _clean_optional(value: object) -> object:
 def _utc_datetime(value: datetime) -> datetime:
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError("Timestamp must include a timezone offset")
-    return value.astimezone(timezone.utc)
+    # Preserve the submitted offset until the scheduling service validates it
+    # against the effective clinic timezone. Persistence still uses UTC.
+    return value
 
 
 class LeadTaskCreateRequest(BaseModel):
@@ -65,12 +74,24 @@ class LeadTaskCreateRequest(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     notes: str | None = Field(default=None, max_length=10_000)
     due_at: datetime
+    timezone: str | None = None
     priority: LeadTaskPriority = LeadTaskPriority.NORMAL
+    contact_method: LeadTaskContactMethod | None = None
     related_activity_id: uuid.UUID | None = None
 
     _normalize_title = field_validator("title", mode="before")(_clean_required)
     _normalize_notes = field_validator("notes", mode="before")(_clean_optional)
     _normalize_due_at = field_validator("due_at")(_utc_datetime)
+
+    @field_validator("timezone")
+    @classmethod
+    def validate_timezone(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            return validate_iana_timezone(value)
+        except InvalidSchedulingTimezoneError as exception:
+            raise ValueError(str(exception)) from exception
 
 
 class LeadTaskUpdateRequest(BaseModel):
@@ -82,7 +103,9 @@ class LeadTaskUpdateRequest(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=200)
     notes: str | None = Field(default=None, max_length=10_000)
     due_at: datetime | None = None
+    timezone: str | None = None
     priority: LeadTaskPriority | None = None
+    contact_method: LeadTaskContactMethod | None = None
     status: LeadTaskStatus | None = None
     related_activity_id: uuid.UUID | None = None
 
@@ -93,6 +116,16 @@ class LeadTaskUpdateRequest(BaseModel):
     @classmethod
     def normalize_due_at(cls, value: datetime | None) -> datetime | None:
         return _utc_datetime(value) if value is not None else None
+
+    @field_validator("timezone")
+    @classmethod
+    def validate_timezone(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            return validate_iana_timezone(value)
+        except InvalidSchedulingTimezoneError as exception:
+            raise ValueError(str(exception)) from exception
 
     @field_validator("status")
     @classmethod
@@ -116,6 +149,8 @@ class LeadTaskUpdateRequest(BaseModel):
         for field_name in required_fields & self.model_fields_set:
             if getattr(self, field_name) is None:
                 raise ValueError(f"{field_name} cannot be null")
+        if "timezone" in self.model_fields_set and "due_at" not in self.model_fields_set:
+            raise ValueError("timezone can only be supplied when due_at is rescheduled")
         return self
 
 
@@ -145,7 +180,9 @@ class LeadTaskData(BaseModel):
     title: str
     notes: str | None
     due_at: datetime
+    timezone: str | None
     priority: LeadTaskPriority
+    contact_method: LeadTaskContactMethod | None
     status: LeadTaskStatus
     related_activity_id: uuid.UUID | None
     completed_by: uuid.UUID | None
@@ -192,20 +229,20 @@ class LeadTaskListFilters(BaseModel):
     assigned_to_me: bool = False
     due_today: bool = False
     overdue: bool = False
-    timezone_name: str = "UTC"
+    timezone_name: str | None = None
     status: LeadTaskStatus | None = None
     task_type: LeadTaskType | None = None
     priority: LeadTaskPriority | None = None
 
     @field_validator("timezone_name")
     @classmethod
-    def validate_timezone(cls, value: str) -> str:
-        value = value.strip()
+    def validate_timezone(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         try:
-            ZoneInfo(value)
-        except ZoneInfoNotFoundError as exception:
-            raise ValueError("timezone must be a valid IANA timezone name") from exception
-        return value
+            return validate_iana_timezone(value)
+        except InvalidSchedulingTimezoneError as exception:
+            raise ValueError(str(exception)) from exception
 
     @model_validator(mode="after")
     def mutually_exclusive_due_filters(self) -> Self:

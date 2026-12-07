@@ -30,6 +30,14 @@ class LeadTask(Base):
             "due_at",
         ),
         Index("ix_t_lead_task_related_activity_id", "related_activity_id"),
+        Index(
+            "ix_t_lead_task_tenant_type_status_due",
+            "tenant_id",
+            "task_type",
+            "status",
+            "due_at",
+            "id",
+        ),
         CheckConstraint(
             "task_type IN ('contact', 'follow_up', 'review', 'other')",
             name="ck_t_lead_task_type",
@@ -41,6 +49,16 @@ class LeadTask(Base):
         CheckConstraint(
             "status IN ('pending', 'in_progress', 'completed', 'cancelled')",
             name="ck_t_lead_task_status",
+        ),
+        CheckConstraint(
+            "contact_method IS NULL OR contact_method IN "
+            "('phone_call', 'text_message', 'email', 'whatsapp', 'other')",
+            name="ck_t_lead_task_contact_method",
+        ),
+        CheckConstraint(
+            "contact_method IS NULL OR contact_method IN "
+            "('phone_call', 'text_message', 'email', 'whatsapp', 'other')",
+            name="ck_t_lead_task_contact_method",
         ),
         CheckConstraint("row_version >= 1", name="ck_t_lead_task_row_version_positive"),
         CheckConstraint(
@@ -76,7 +94,9 @@ class LeadTask(Base):
     task_type: Mapped[str] = mapped_column(String(30), nullable=False)
     title: Mapped[str] = mapped_column(String(200), nullable=False)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    contact_method: Mapped[str | None] = mapped_column(String(30), nullable=True)
     due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    timezone: Mapped[str | None] = mapped_column(String(100), nullable=True)
     priority: Mapped[str] = mapped_column(
         String(20), nullable=False, default="normal", server_default="normal"
     )

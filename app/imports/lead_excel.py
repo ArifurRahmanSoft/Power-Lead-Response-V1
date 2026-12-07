@@ -2,61 +2,125 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
+from datetime import date, datetime
 from io import BytesIO
-from typing import Any
+from typing import Any, Iterable
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font, PatternFill
 from openpyxl.worksheet.datavalidation import DataValidation
-from pydantic import ValidationError
+from openpyxl.workbook.defined_name import DefinedName
 
-from app.core.lead_catalogs import (
-    CURRENCY_CODES,
-    CompanySize,
-    ConsentStatus,
-    EmailStatus,
-    LeadPriority,
-    RevenuePeriod,
-)
-from app.schemas.lead import LeadFields, validation_errors
-from app.utils.lead_normalization import country_catalog_names
+from app.models.lead_dropdown import LeadDropdownOption
+from app.models.service import Service
 
-CANONICAL_COLUMNS = (
-    "first_name",
-    "last_name",
-    "email",
-    "designation",
-    "company",
-    "country",
-    "email_status",
-    "linkedin_url",
-    "facebook_url",
-    "instagram_url",
-    "x_url",
-    "github_url",
-    "phone",
-    "whatsapp_number",
-    "city",
-    "state",
-    "company_website",
-    "industry",
-    "service_requested",
-    "company_size",
-    "revenue_amount",
-    "revenue_currency",
-    "revenue_period",
-    "notes",
-    "consent_status",
-    "consent_evidence",
-    "consent_reference",
-    "priority",
+
+CLINIC_TEMPLATE_VERSION = "clinic-v3"
+SUPPORTED_CLINIC_TEMPLATE_VERSIONS = frozenset(
+    {"clinic-v1", "clinic-v2", CLINIC_TEMPLATE_VERSION}
 )
-REQUIRED_COLUMNS = frozenset({"first_name", "last_name", "email"})
-TEXT_ONLY_COLUMNS = frozenset({"phone", "whatsapp_number"})
-TEMPLATE_COLUMNS = tuple(
-    column for column in CANONICAL_COLUMNS if column != "consent_evidence"
+CLINIC_COLUMN_HEADERS: tuple[tuple[str, str], ...] = (
+    ("first_name", "Legal first name"),
+    ("last_name", "Legal last name"),
+    ("date_of_birth", "Date of birth"),
+    ("phone", "Mobile phone"),
+    ("whatsapp_number", "WhatsApp number"),
+    ("email", "Email"),
+    ("contact_method", "Preferred contact method"),
+    ("best_contact_time", "Best time to contact"),
+    ("preferred_language", "Preferred language"),
+    ("okay_voicemail", "Voicemail permission"),
+    ("okay_sms", "Care-related SMS consent"),
+    ("lead_source", "Lead source"),
+    ("received_at", "Received on"),
+    ("service_interest", "Service interest"),
+    ("primary_concern", "Primary concern"),
+    ("inquiry_summary", "Inquiry summary"),
+    ("initial_lead_status", "Initial intake status"),
+    ("assigned_owner_id", "Assigned owner ID"),
+    ("referrer_name", "Referring provider / contact"),
+    ("referrer_role", "Referrer role"),
+    ("referrer_organization", "Referrer organization"),
+    ("referrer_phone", "Referrer phone"),
+    ("patient_referral_consent", "Patient referral consent"),
+    ("diagnosis_status", "Diagnosis status"),
+    ("current_provider_status", "Current mental health provider"),
+    ("medication_trial_status", "Prior medication trials"),
+    ("psychotherapy_status", "Prior psychotherapy"),
+    ("previous_tms", "Previous TMS"),
+    ("insurance_status", "Insurance status"),
+    ("implant_flag", "Metal or implanted device concern"),
+    ("neurological_flag", "Seizure / neurological history"),
+    ("clinical_handoff_note", "Clinical handoff note"),
+    ("internal_note", "Internal routing note"),
 )
-TEMPLATE_HEADER_LABELS = {"whatsapp_number": "WhatsApp Number"}
+LEGACY_CLINIC_COLUMN_HEADERS: tuple[tuple[str, str], ...] = (
+    ("preferred_name", "Preferred name"),
+    ("safety_flag", "Urgent safety concern"),
+    ("next_action", "Next action"),
+    ("follow_up_due", "Follow-up due"),
+)
+CLINIC_COLUMNS = tuple(field for field, _ in CLINIC_COLUMN_HEADERS)
+# Import-level compatibility alias. Its contents now deliberately describe the
+# clinic-only contract rather than the retired general-lead template.
+CANONICAL_COLUMNS = CLINIC_COLUMNS
+HEADER_BY_FIELD = dict(CLINIC_COLUMN_HEADERS)
+REQUIRED_COLUMNS = frozenset(
+    {
+        "first_name",
+        "last_name",
+        "date_of_birth",
+        "phone",
+        "contact_method",
+        "lead_source",
+        "received_at",
+        "service_interest",
+        "primary_concern",
+        "initial_lead_status",
+        "assigned_owner_id",
+    }
+)
+TEXT_ONLY_COLUMNS = frozenset(
+    {
+        "phone",
+        "whatsapp_number",
+        "referrer_phone",
+        "assigned_owner_id",
+        "received_at",
+        "follow_up_due",
+    }
+)
+BOOLEAN_COLUMNS = frozenset(
+    {"okay_voicemail", "okay_sms", "patient_referral_consent"}
+)
+LOOKUP_IMPORT_FIELDS: dict[str, str] = {
+    "best_contact_time": "best_contact_time",
+    "preferred_language": "preferred_language",
+    "lead_source": "lead_source",
+    "primary_concern": "primary_concern",
+    "initial_lead_status": "initial_lead_status",
+    "referrer_role": "referrer_role",
+    "diagnosis_status": "diagnosis_status",
+    "current_provider_status": "current_provider_status",
+    "medication_trial_status": "medication_trial_status",
+    "psychotherapy_status": "psychotherapy_status",
+    "previous_tms": "previous_tms",
+    "insurance_status": "insurance_status",
+    "implant_flag": "implant_flag",
+    "neurological_flag": "neurological_flag",
+    "safety_flag": "safety_flag",
+    "next_action": "next_action",
+}
+LOOKUP_OR_ENUM_TEXT_COLUMNS = frozenset(
+    {*LOOKUP_IMPORT_FIELDS, "contact_method", "service_interest"}
+)
+BOOLEAN_TEXT: dict[str, bool] = {
+    "yes": True,
+    "true": True,
+    "no": False,
+    "false": False,
+}
+CONTACT_METHODS = ("phone_call", "text_message", "email")
 
 
 class LeadImportFileError(Exception):
@@ -68,6 +132,7 @@ class ParsedLeadRow:
     row_number: int
     data: dict[str, Any]
     errors: list[dict[str, str]]
+    warnings: list[dict[str, str]]
     row_hash: str
 
 
@@ -76,10 +141,37 @@ class ParsedWorkbook:
     rows: list[ParsedLeadRow]
     mapping: dict[str, str]
     file_sha256: str
+    template_version: str | None
 
 
 def normalize_header(value: object) -> str:
     return re.sub(r"[^a-z0-9]+", "_", str(value).strip().casefold()).strip("_")
+
+
+HEADER_ALIASES = {
+    normalize_header(alias): field
+    for field, label in (*CLINIC_COLUMN_HEADERS, *LEGACY_CLINIC_COLUMN_HEADERS)
+    for alias in (field, label)
+}
+
+# These columns are not part of clinic-v3 and are never executable. If a user
+# adds one, preview surfaces a stable warning instead of silently suggesting
+# that scheduling occurred. Legacy next_action/follow_up_due remain separately
+# recognized for clinic-v1/v2 compatibility.
+UNSUPPORTED_IMMEDIATE_ACTION_HEADERS = frozenset(
+    normalize_header(value)
+    for value in (
+        "Immediate action",
+        "Action type",
+        "Follow-up task",
+        "Follow-up assignee",
+        "Task due at",
+        "Appointment",
+        "Appointment date",
+        "Appointment time",
+        "Scheduled at",
+    )
+)
 
 
 def _safe_cell(value: object) -> object:
@@ -88,99 +180,173 @@ def _safe_cell(value: object) -> object:
     return value
 
 
-def _add_list_validation(sheet: Any, column_index: int, formula: str) -> None:
-    validation = DataValidation(type="list", formula1=formula, allow_blank=True)
-    validation.error = "Select a documented value from the list"
-    validation.errorTitle = "Invalid value"
+def _range_name(value: str) -> str:
+    return "clinic_" + re.sub(r"[^a-z0-9]+", "_", value.casefold()).strip("_")
+
+
+def _add_named_validation(
+    workbook: Workbook,
+    sheet: Any,
+    *,
+    target_field: str,
+    source_sheet: str,
+    source_column: int,
+    row_count: int,
+    range_name: str,
+) -> None:
+    if row_count < 1:
+        return
+    source_letter = workbook[source_sheet].cell(1, source_column).column_letter
+    workbook.defined_names.add(
+        DefinedName(
+            range_name,
+            attr_text=f"'{source_sheet}'!${source_letter}$2:${source_letter}${row_count + 1}",
+        )
+    )
+    validation = DataValidation(type="list", formula1=f"={range_name}", allow_blank=True)
+    validation.error = "Select a current documented value"
+    validation.errorTitle = "Invalid clinic value"
     sheet.add_data_validation(validation)
-    validation.add(f"{sheet.cell(1, column_index).column_letter}2:{sheet.cell(1, column_index).column_letter}5001")
+    target_index = CLINIC_COLUMNS.index(target_field) + 1
+    target_letter = sheet.cell(1, target_index).column_letter
+    validation.add(f"{target_letter}2:{target_letter}5001")
 
 
-def build_import_template() -> bytes:
+def build_import_template(
+    *,
+    dropdowns: dict[str, list[LeadDropdownOption]],
+    services: list[Service],
+    assignees: Iterable[tuple[str, str]],
+) -> bytes:
     workbook = Workbook()
     leads = workbook.active
     leads.title = "Leads"
     instructions = workbook.create_sheet("Instructions", 0)
-    sample = workbook.create_sheet("Sample")
-    catalogs = workbook.create_sheet("Catalogs")
+    lookup_sheet = workbook.create_sheet("Lookup References")
+    service_sheet = workbook.create_sheet("Service References")
+    owner_sheet = workbook.create_sheet("Eligible Owners")
+    allowed_sheet = workbook.create_sheet("Allowed Values")
+    metadata = workbook.create_sheet("_Template")
+    metadata["A1"] = CLINIC_TEMPLATE_VERSION
+    metadata.sheet_state = "hidden"
 
-    instructions.append(["PowerLead Lead Import Template"])
-    instructions.append(["Enter data only in the Leads sheet. The Sample sheet is guidance and is not imported."])
-    instructions.append(["Required columns", "first_name, last_name, email"])
-    instructions.append(["Country", "Country name, for example Bangladesh or United States; ISO codes remain accepted"])
-    instructions.append(["URLs", "Bare domains such as google.com are accepted and stored as https://google.com"])
-    instructions.append(["Revenue", "amount, ISO 4217 currency, and period must be supplied together"])
-    instructions.append(["Phone", "Keep phone cells formatted as Text to preserve leading zero or +"])
-    instructions.append([
-        "WhatsApp Number",
-        "Optional. Use an international number, or provide Country for a local number; keep the cell formatted as Text",
-    ])
-    instructions.append([
-        "Consent",
-        "Consent evidence is optional. Importing never grants consent or sends messages",
-    ])
+    instructions.append(["PowerLead Clinic Lead Import Template"])
+    instructions.append(["Template version", CLINIC_TEMPLATE_VERSION])
+    instructions.append(["Data entry", "Enter synthetic/authorized patient data only in the Leads sheet."])
+    instructions.append(["Required columns", ", ".join(HEADER_BY_FIELD[field] for field in CLINIC_COLUMNS if field in REQUIRED_COLUMNS)])
+    instructions.append(["DOB", "YYYY-MM-DD. Excel-native Date cells are accepted for DOB only."])
+    instructions.append(["Date/time", "Received on requires timezone-aware ISO 8601 text, for example 2026-11-22T10:00:00+06:00. Legacy clinic-v1/v2 Follow-up due values use the same format."])
+    instructions.append(["Phones and IDs", "Format Mobile phone, WhatsApp number, Referrer phone and Assigned owner ID as Text."])
+    instructions.append(["WhatsApp number", "Optional. Use a valid full international number beginning with +. A local number cannot be normalized because clinic intake has no country field."])
+    instructions.append(["Immediate actions", "This workbook creates Leads only. Create Follow-ups or Appointments through manual Lead entry or the explicit Lead Details actions."])
+    instructions.append(["Preview", "Uploading and previewing validates rows only; it does not create Leads."])
+    instructions.append(["Commit", "Only an explicit import commit creates eligible Leads. Import never creates tasks, appointments, communications or outbound messages."])
+    instructions.append(["Consent", "Imported contact details do not grant email, SMS or WhatsApp messaging consent."])
+    instructions.append(["Legacy routing", "Clinic-v1/v2 Urgent safety concern, Next action and Follow-up due columns remain readable but are not present or required in this template."])
+    instructions.append(["Booleans", "Accepted values: Yes, No, true, false. Blank means not stated."])
+    instructions.append(["Lookups", "Use an exact active code or display label from Lookup References; surrounding whitespace and case are normalized."])
+    instructions.append(["Services", "Use an exact active service name or unique short name from Service References."])
+    instructions.append(["Owners", "Use the eligible user's UUID from Eligible Owners, never a display name."])
+    instructions.append(["Privacy", "No patient sample rows are included. Import does not send messages, book appointments or make clinical decisions."])
     instructions["A1"].font = Font(bold=True, size=14)
+    instructions.column_dimensions["A"].width = 24
+    instructions.column_dimensions["B"].width = 110
 
+    leads.append([label for _, label in CLINIC_COLUMN_HEADERS])
+    leads.freeze_panes = "A2"
+    leads.auto_filter.ref = f"A1:{leads.cell(1, len(CLINIC_COLUMNS)).column_letter}1"
     header_fill = PatternFill("solid", fgColor="D9EAF7")
-    for sheet in (leads, sample):
-        sheet.append([TEMPLATE_HEADER_LABELS.get(field, field) for field in TEMPLATE_COLUMNS])
-        sheet.freeze_panes = "A2"
-        sheet.auto_filter.ref = f"A1:{sheet.cell(1, len(TEMPLATE_COLUMNS)).column_letter}1"
-        for cell in sheet[1]:
-            cell.font = Font(bold=True)
-            cell.fill = header_fill
-        for index, field in enumerate(TEMPLATE_COLUMNS, start=1):
-            label = TEMPLATE_HEADER_LABELS.get(field, field)
-            sheet.column_dimensions[sheet.cell(1, index).column_letter].width = max(14, len(label) + 2)
-        for text_field in ("phone", "whatsapp_number"):
-            text_column = TEMPLATE_COLUMNS.index(text_field) + 1
+    for cell in leads[1]:
+        cell.font = Font(bold=True)
+        cell.fill = header_fill
+    for index, (field, label) in enumerate(CLINIC_COLUMN_HEADERS, start=1):
+        letter = leads.cell(1, index).column_letter
+        leads.column_dimensions[letter].width = min(max(16, len(label) + 2), 34)
+        if field in TEXT_ONLY_COLUMNS or field == "email":
             for row in range(2, 5002):
-                sheet.cell(row, text_column).number_format = "@"
+                leads.cell(row, index).number_format = "@"
+        elif field == "date_of_birth":
+            for row in range(2, 5002):
+                leads.cell(row, index).number_format = "yyyy-mm-dd"
 
-    sample_values = {
-        "first_name": "Sample",
-        "last_name": "Person",
-        "email": "sample@example.com",
-        "company": "Example Company",
-        "country": "Bangladesh",
-        "email_status": "unknown",
-        "phone": "+8801000000000",
-        "whatsapp_number": "+8801712345678",
-        "company_website": "google.com",
-        "service_requested": "Website Design",
-        "company_size": "11_50",
-        "revenue_amount": "100000.00",
-        "revenue_currency": "USD",
-        "revenue_period": "annual",
-        "consent_status": "unknown",
-        "priority": "normal",
-    }
-    for column, field in enumerate(TEMPLATE_COLUMNS, start=1):
-        sample_value = sample_values.get(field, "")
-        sample.cell(
-            2,
-            column,
-            sample_value if field in TEXT_ONLY_COLUMNS else _safe_cell(sample_value),
+    lookup_column = 1
+    for import_field, group in LOOKUP_IMPORT_FIELDS.items():
+        if import_field not in CLINIC_COLUMNS:
+            continue
+        options = dropdowns.get(group, [])
+        lookup_sheet.cell(1, lookup_column, f"{HEADER_BY_FIELD[import_field]} code")
+        lookup_sheet.cell(1, lookup_column + 1, f"{HEADER_BY_FIELD[import_field]} label")
+        for row, option in enumerate(options, start=2):
+            lookup_sheet.cell(row, lookup_column, _safe_cell(option.code))
+            lookup_sheet.cell(row, lookup_column + 1, _safe_cell(option.label))
+        _add_named_validation(
+            workbook,
+            leads,
+            target_field=import_field,
+            source_sheet=lookup_sheet.title,
+            source_column=lookup_column + 1,
+            row_count=len(options),
+            range_name=_range_name(import_field),
+        )
+        lookup_column += 2
+
+    service_sheet.append(["Service name", "Short name"])
+    for service in services:
+        service_sheet.append([_safe_cell(service.service_name), _safe_cell(service.service_short_name)])
+    _add_named_validation(
+        workbook,
+        leads,
+        target_field="service_interest",
+        source_sheet=service_sheet.title,
+        source_column=1,
+        row_count=len(services),
+        range_name="clinic_service_interest",
+    )
+
+    owner_rows = list(assignees)
+    owner_sheet.append(["User ID", "Display name"])
+    for owner_id, label in owner_rows:
+        owner_sheet.append([owner_id, _safe_cell(label)])
+    owner_sheet.column_dimensions["A"].width = 38
+    _add_named_validation(
+        workbook,
+        leads,
+        target_field="assigned_owner_id",
+        source_sheet=owner_sheet.title,
+        source_column=1,
+        row_count=len(owner_rows),
+        range_name="clinic_assigned_owner_id",
+    )
+
+    allowed_sheet.append(["Preferred contact method", "Boolean"])
+    for row, value in enumerate(CONTACT_METHODS, start=2):
+        allowed_sheet.cell(row, 1, value)
+    for row, value in enumerate(("Yes", "No", "true", "false"), start=2):
+        allowed_sheet.cell(row, 2, value)
+    _add_named_validation(
+        workbook,
+        leads,
+        target_field="contact_method",
+        source_sheet=allowed_sheet.title,
+        source_column=1,
+        row_count=len(CONTACT_METHODS),
+        range_name="clinic_contact_method",
+    )
+    for boolean_field in BOOLEAN_COLUMNS:
+        _add_named_validation(
+            workbook,
+            leads,
+            target_field=boolean_field,
+            source_sheet=allowed_sheet.title,
+            source_column=2,
+            row_count=4,
+            range_name=f"clinic_{boolean_field}",
         )
 
-    catalog_values = {
-        "email_status": [item.value for item in EmailStatus],
-        "company_size": [item.value for item in CompanySize],
-        "revenue_period": [item.value for item in RevenuePeriod],
-        "consent_status": [item.value for item in ConsentStatus],
-        "priority": [item.value for item in LeadPriority],
-        "country": country_catalog_names(),
-        "revenue_currency": sorted(CURRENCY_CODES),
-    }
-    for column, (name, values) in enumerate(catalog_values.items(), start=1):
-        catalogs.cell(1, column, name)
-        for row, value in enumerate(values, start=2):
-            catalogs.cell(row, column, value)
-        target_column = TEMPLATE_COLUMNS.index(name) + 1
-        letter = catalogs.cell(1, column).column_letter
-        _add_list_validation(leads, target_column, f"Catalogs!${letter}$2:${letter}${len(values) + 1}")
-    catalogs.sheet_state = "hidden"
-
+    for sheet in (lookup_sheet, service_sheet, owner_sheet, allowed_sheet):
+        sheet.freeze_panes = "A2"
+        for cell in sheet[1]:
+            cell.font = Font(bold=True)
     output = BytesIO()
     workbook.save(output)
     return output.getvalue()
@@ -199,12 +365,23 @@ def parse_mapping(mapping_json: str | None) -> dict[str, str]:
     for source, target in raw.items():
         normalized_source = normalize_header(source)
         normalized_target = normalize_header(target)
-        if normalized_target not in CANONICAL_COLUMNS:
-            raise LeadImportFileError(f"Unknown canonical field: {target}")
-        if normalized_target in mapping.values():
-            raise LeadImportFileError(f"Canonical field mapped more than once: {target}")
-        mapping[normalized_source] = normalized_target
+        canonical = HEADER_ALIASES.get(normalized_target)
+        if canonical is None:
+            raise LeadImportFileError(f"Unknown clinic field: {target}")
+        if canonical in mapping.values():
+            raise LeadImportFileError(f"Clinic field mapped more than once: {target}")
+        mapping[normalized_source] = canonical
     return mapping
+
+
+def _parse_boolean(value: object) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().casefold()
+        if normalized in BOOLEAN_TEXT:
+            return BOOLEAN_TEXT[normalized]
+    raise ValueError("Use Yes, No, true, or false")
 
 
 def parse_workbook(
@@ -222,12 +399,18 @@ def parse_workbook(
         )
     except Exception as exception:
         raise LeadImportFileError("The uploaded file is not a valid .xlsx workbook") from exception
-
-    sheet = workbook["Leads"] if "Leads" in workbook.sheetnames else workbook.active
+    if "Leads" not in workbook.sheetnames:
+        raise LeadImportFileError("Workbook must contain a Leads sheet; download the current clinic template")
+    sheet = workbook["Leads"]
     if sheet.max_row > max_rows + 1:
         raise LeadImportFileError(f"Workbook exceeds the {max_rows} row limit")
     if sheet.max_column > 200:
         raise LeadImportFileError("Workbook exceeds the 200 column limit")
+    template_version = None
+    if "_Template" in workbook.sheetnames:
+        template_version = str(workbook["_Template"]["A1"].value or "").strip()
+        if template_version not in SUPPORTED_CLINIC_TEMPLATE_VERSIONS:
+            raise LeadImportFileError("Unsupported clinic template version; download the current template")
     row_iterator = sheet.iter_rows()
     try:
         header_cells = next(row_iterator)
@@ -240,17 +423,25 @@ def parse_workbook(
     if not any(source_headers):
         raise LeadImportFileError("Workbook has no headers")
     explicit_mapping = parse_mapping(mapping_json)
-    mapping = {
-        source: explicit_mapping.get(source, source)
-        for source in source_headers
-        if source and explicit_mapping.get(source, source) in CANONICAL_COLUMNS
+    mapping: dict[str, str] = {}
+    for source in source_headers:
+        if not source:
+            continue
+        canonical = explicit_mapping.get(source) or HEADER_ALIASES.get(source)
+        if canonical is not None:
+            mapping[source] = canonical
+    unsupported_action_indexes = {
+        index
+        for index, source in enumerate(source_headers)
+        if source in UNSUPPORTED_IMMEDIATE_ACTION_HEADERS and source not in mapping
     }
     if len(set(mapping.values())) != len(mapping.values()):
-        raise LeadImportFileError("Multiple source headers map to the same canonical field")
+        raise LeadImportFileError("Multiple source headers map to the same clinic field")
     missing = REQUIRED_COLUMNS - set(mapping.values())
     if missing:
+        labels = [HEADER_BY_FIELD[field] for field in CLINIC_COLUMNS if field in missing]
         raise LeadImportFileError(
-            "Missing required mapped columns: " + ", ".join(sorted(missing))
+            "Missing required clinic columns: " + ", ".join(labels) + ". Download the current clinic template."
         )
 
     parsed_rows: list[ParsedLeadRow] = []
@@ -261,6 +452,29 @@ def parse_workbook(
             continue
         values: dict[str, Any] = {}
         errors: list[dict[str, str]] = []
+        warnings: list[dict[str, str]] = []
+        unsupported_action_values = [
+            cells[index]
+            for index in unsupported_action_indexes
+            if index < len(cells) and cells[index].value not in (None, "")
+        ]
+        if unsupported_action_values:
+            if any(cell.data_type == "f" for cell in unsupported_action_values):
+                errors.append(
+                    {
+                        "field": "immediate_action",
+                        "message": "Formula cells are not allowed",
+                    }
+                )
+            warnings.append(
+                {
+                    "field": "immediate_action",
+                    "message": (
+                        "Scheduling columns are ignored by clinic import; use manual "
+                        "Lead entry or an explicit Lead Details action."
+                    ),
+                }
+            )
         for index, cell in enumerate(cells):
             if index >= len(source_headers):
                 break
@@ -273,34 +487,38 @@ def parse_workbook(
             value = cell.value
             if value in (None, ""):
                 continue
-            if canonical in TEXT_ONLY_COLUMNS and value not in (None, "") and not isinstance(value, str):
+            if canonical in TEXT_ONLY_COLUMNS and not isinstance(value, str):
                 errors.append(
-                    {
-                        "field": canonical,
-                        "message": (
-                            "WhatsApp number must be stored as text to preserve formatting"
-                            if canonical == "whatsapp_number"
-                            else "Phone must be stored as text to preserve formatting"
-                        ),
-                    }
+                    {"field": canonical, "message": "Value must be stored as Text to preserve formatting and timezone information"}
                 )
                 continue
-            values[canonical] = value
+            if canonical in LOOKUP_OR_ENUM_TEXT_COLUMNS and not isinstance(value, str):
+                errors.append({"field": canonical, "message": "Use an exact documented code or label"})
+                continue
+            if canonical in BOOLEAN_COLUMNS:
+                try:
+                    values[canonical] = _parse_boolean(value)
+                except ValueError as exception:
+                    errors.append({"field": canonical, "message": str(exception)})
+                continue
+            if canonical == "date_of_birth" and isinstance(value, (date, datetime)):
+                values[canonical] = (value.date() if isinstance(value, datetime) else value).isoformat()
+                continue
+            if canonical == "date_of_birth" and not isinstance(value, str):
+                errors.append({"field": canonical, "message": "Use YYYY-MM-DD or an Excel Date cell"})
+                continue
+            values[canonical] = value.strip() if isinstance(value, str) else value
 
-        original_email = str(values.get("email", "")).strip()
-        if not errors:
-            try:
-                validated = LeadFields.model_validate(values)
-                values = validated.model_dump(mode="json")
-                values["email_original"] = original_email
-            except ValidationError as exception:
-                errors.extend(validation_errors(exception))
+        for required in REQUIRED_COLUMNS:
+            if required not in values:
+                errors.append({"field": required, "message": f"{HEADER_BY_FIELD[required]} is required"})
         stable_json = json.dumps(values, sort_keys=True, default=str, separators=(",", ":"))
         parsed_rows.append(
             ParsedLeadRow(
                 row_number=row_number,
                 data=values,
                 errors=errors,
+                warnings=warnings,
                 row_hash=hashlib.sha256(stable_json.encode("utf-8")).hexdigest(),
             )
         )
@@ -310,4 +528,33 @@ def parse_workbook(
         rows=parsed_rows,
         mapping=mapping,
         file_sha256=hashlib.sha256(file_bytes).hexdigest(),
+        template_version=template_version,
     )
+
+
+def build_import_error_workbook(rows: Iterable[Any]) -> bytes:
+    """Create a formula-safe error report without copying patient row values."""
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "Import Errors"
+    sheet.append(["Excel row", "Status", "Field", "Message"])
+    for cell in sheet[1]:
+        cell.font = Font(bold=True)
+    for row in rows:
+        for error in row.errors:
+            sheet.append(
+                [
+                    row.row_number,
+                    _safe_cell(row.status),
+                    _safe_cell(str(error.get("field", "row"))),
+                    _safe_cell(str(error.get("message", "Invalid row"))),
+                ]
+            )
+    sheet.freeze_panes = "A2"
+    sheet.column_dimensions["A"].width = 12
+    sheet.column_dimensions["B"].width = 16
+    sheet.column_dimensions["C"].width = 30
+    sheet.column_dimensions["D"].width = 90
+    output = BytesIO()
+    workbook.save(output)
+    return output.getvalue()

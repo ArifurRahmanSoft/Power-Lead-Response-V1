@@ -1,6 +1,7 @@
 import uuid
 from datetime import datetime
 from decimal import Decimal
+from enum import StrEnum
 from typing import Any, Self
 
 from pydantic import (
@@ -28,6 +29,8 @@ from app.utils.lead_normalization import (
     normalize_optional_url,
     normalize_optional_whatsapp_number,
 )
+from app.schemas.lead_operational import LeadOperationalSummary, OperationalPositionCode
+from app.schemas.reporting import ReportingScope
 
 URL_FIELDS = (
     "linkedin_url",
@@ -57,7 +60,7 @@ class LeadFields(BaseModel):
 
     first_name: str = Field(min_length=1, max_length=120)
     last_name: str = Field(min_length=1, max_length=120)
-    email: EmailStr
+    email: EmailStr | None = None
     designation: str | None = Field(default=None, max_length=160)
     company: str | None = Field(default=None, max_length=200)
     country: str | None = None
@@ -152,6 +155,12 @@ class LeadFields(BaseModel):
 class LeadCreateRequest(LeadFields):
     status: LeadStatus = LeadStatus.NEW
     assigned_user_id: uuid.UUID | None = None
+
+    @model_validator(mode="after")
+    def require_email(self) -> Self:
+        if self.email is None:
+            raise ValueError("Email is required")
+        return self
 
 
 class LeadEngageRequest(BaseModel):
@@ -293,7 +302,7 @@ class LeadData(BaseModel):
     tracking_id: str
     first_name: str
     last_name: str
-    email: EmailStr
+    email: EmailStr | None
     designation: str | None
     company: str | None
     country: str | None
@@ -336,6 +345,7 @@ class LeadData(BaseModel):
     conversion_blocking_reason: str | None = None
     can_mark_engaged: bool = False
     engagement_blocking_reason: str | None = None
+    operational_summary: LeadOperationalSummary | None = None
 
     @field_validator("country", mode="before")
     @classmethod
@@ -359,6 +369,84 @@ class LeadListData(BaseModel):
 class LeadListResponse(BaseModel):
     success: bool
     data: LeadListData
+
+
+class AllLeadConversionFilter(StrEnum):
+    ALL = "all"
+    CONVERTED = "converted"
+    NOT_CONVERTED = "not_converted"
+
+
+class AllLeadFilterParams(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    search: str | None = Field(default=None, max_length=255)
+    service_id: int | None = Field(default=None, ge=1)
+    status: LeadStatus | None = None
+    operational_position: OperationalPositionCode | None = None
+    assigned_user_id: uuid.UUID | None = None
+    conversion: AllLeadConversionFilter = AllLeadConversionFilter.ALL
+
+    @field_validator("search", mode="before")
+    @classmethod
+    def clean_search(cls, value: object) -> object:
+        if not isinstance(value, str):
+            return value
+        return value.strip() or None
+
+
+class AllLeadServiceReference(BaseModel):
+    id: int
+    label: str | None
+
+
+class AllLeadUserReference(BaseModel):
+    id: uuid.UUID
+    label: str | None
+
+
+class AllLeadPatientReference(BaseModel):
+    id: uuid.UUID
+
+
+class AllLeadOperationalPosition(BaseModel):
+    position_code: OperationalPositionCode
+    position_label: str
+
+
+class AllLeadListItem(BaseModel):
+    id: uuid.UUID
+    tracking_id: str
+    name: str
+    first_name: str
+    last_name: str
+    phone: str | None
+    whatsapp_number: str | None
+    email: str | None
+    service_interest: AllLeadServiceReference | None
+    lifecycle_status: LeadStatus
+    operational_summary: AllLeadOperationalPosition
+    assigned_user: AllLeadUserReference | None
+    is_converted: bool
+    patient_reference: AllLeadPatientReference | None
+    can_view_lead: bool
+    can_view_patient: bool
+
+
+class AllLeadListData(BaseModel):
+    items: list[AllLeadListItem]
+    page: int
+    size: int
+    total: int
+    scope: ReportingScope
+    scope_description: str
+    applied_filters: dict[str, Any]
+    calculated_at: datetime
+
+
+class AllLeadListResponse(BaseModel):
+    success: bool = True
+    data: AllLeadListData
 
 
 class LeadServiceOption(BaseModel):
@@ -392,6 +480,8 @@ class LeadImportRowData(BaseModel):
     row_number: int
     status: str
     errors: list[LeadImportRowError]
+    warnings: list[LeadImportRowError] = Field(default_factory=list)
+    values: dict[str, Any] = Field(default_factory=dict)
     lead_id: uuid.UUID | None = None
 
 
@@ -447,6 +537,8 @@ class LeadFilterParams(BaseModel):
         default=None,
         pattern="^(initial|follow_up|second_follow_up|final_follow_up)$",
     )
+    operational_position: OperationalPositionCode | None = None
+    has_overdue_follow_up: bool | None = None
 
     @field_validator("country", mode="before")
     @classmethod

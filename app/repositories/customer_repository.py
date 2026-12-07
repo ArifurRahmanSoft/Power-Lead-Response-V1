@@ -1,7 +1,7 @@
 import uuid
 from dataclasses import dataclass
 
-from sqlalchemy import exists, func, or_, select
+from sqlalchemy import String, cast, exists, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.models.customer import Customer, LeadConversion
@@ -14,7 +14,7 @@ class CustomerPage:
     total: int
 
 
-def _customer_scope_condition(assigned_scope_user_id: uuid.UUID):
+def customer_scope_condition(assigned_scope_user_id: uuid.UUID):
     converted_assigned = exists(
         select(LeadConversion.id)
         .join(Lead, Lead.id == LeadConversion.lead_id)
@@ -99,7 +99,7 @@ def get_customer(
     )
     if assigned_scope_user_id is not None:
         statement = statement.where(
-            _customer_scope_condition(assigned_scope_user_id)
+            customer_scope_condition(assigned_scope_user_id)
         )
     if for_update:
         statement = statement.with_for_update()
@@ -144,6 +144,34 @@ def get_conversion_by_lead(
     )
 
 
+def get_conversion(
+    database_session: Session,
+    *,
+    tenant_id: uuid.UUID,
+    conversion_id: uuid.UUID,
+) -> LeadConversion | None:
+    return database_session.scalar(
+        select(LeadConversion).where(
+            LeadConversion.tenant_id == tenant_id,
+            LeadConversion.id == conversion_id,
+        )
+    )
+
+
+def get_conversion_by_idempotency_key(
+    database_session: Session,
+    *,
+    tenant_id: uuid.UUID,
+    idempotency_key: str,
+) -> LeadConversion | None:
+    return database_session.scalar(
+        select(LeadConversion).where(
+            LeadConversion.tenant_id == tenant_id,
+            LeadConversion.idempotency_key == idempotency_key,
+        )
+    )
+
+
 def list_customers(
     database_session: Session,
     *,
@@ -160,7 +188,10 @@ def list_customers(
             or_(
                 func.lower(Customer.first_name).like(pattern),
                 func.lower(Customer.last_name).like(pattern),
-                func.lower(Customer.email).like(pattern),
+                func.lower(func.coalesce(Customer.email, "")).like(pattern),
+                func.lower(func.coalesce(Customer.phone, "")).like(pattern),
+                func.lower(func.coalesce(Customer.whatsapp_number, "")).like(pattern),
+                cast(Customer.id, String).like(pattern),
                 func.lower(func.coalesce(Customer.company, "")).like(pattern),
                 func.lower(func.coalesce(Customer.designation, "")).like(pattern),
                 func.lower(func.coalesce(Customer.service_requested, "")).like(pattern),
@@ -169,18 +200,14 @@ def list_customers(
     statement = select(Customer).where(*conditions)
     if assigned_scope_user_id is not None:
         statement = statement.where(
-            _customer_scope_condition(assigned_scope_user_id)
+            customer_scope_condition(assigned_scope_user_id)
         )
     total = database_session.scalar(
         select(func.count()).select_from(statement.subquery())
     ) or 0
     items = list(
         database_session.scalars(
-            statement.order_by(
-                Customer.last_name.asc(),
-                Customer.first_name.asc(),
-                Customer.id.asc(),
-            )
+            statement.order_by(Customer.created_at.desc(), Customer.id.desc())
             .offset((page - 1) * size)
             .limit(size)
         ).all()
