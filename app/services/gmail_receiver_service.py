@@ -29,7 +29,11 @@ from app.models.gmail_receiver import (
 )
 from app.models.membership import TenantMembership
 from app.providers.gmail import (
+    GMAIL_ALLOWLISTED_CLASSIFICATIONS,
+    GMAIL_ALLOWLISTED_PROVIDER_REASON_CODES,
+    GMAIL_READONLY_SCOPE,
     GMAIL_REQUIRED_SCOPES,
+    GMAIL_SEND_SCOPE,
     GmailAuthorizationRevokedError,
     GmailHistoryExpiredError,
     GmailOAuthNotConfiguredError,
@@ -168,6 +172,46 @@ def _safe_label(value: str | None, email: str) -> str:
     return (normalized or email)[:120]
 
 
+def _provider_failure_details(
+    exception: Exception,
+    *,
+    stage: str,
+    operation_id: uuid.UUID | None = None,
+    account: GmailReceiverAccount | None = None,
+) -> dict[str, Any]:
+    granted = set(account.granted_scopes) if account is not None else set()
+    details: dict[str, Any] = {
+        "stage": stage,
+        "reason_code": getattr(exception, "code", "gmail_provider_failure"),
+        "provider_http_status": None,
+        "provider_reason_code": None,
+        "classification": None,
+        "gmail_readonly_scope_granted": (
+            GMAIL_READONLY_SCOPE in granted if account is not None else None
+        ),
+        "gmail_send_scope_granted": (
+            GMAIL_SEND_SCOPE in granted if account is not None else None
+        ),
+    }
+    if operation_id is not None:
+        details["operation_id"] = str(operation_id)
+    if account is not None:
+        details["account_id"] = str(account.id)
+    if isinstance(exception, GmailProviderError):
+        details["provider_http_status"] = exception.http_status
+        details["provider_reason_code"] = (
+            exception.provider_reason_code
+            if exception.provider_reason_code in GMAIL_ALLOWLISTED_PROVIDER_REASON_CODES
+            else None
+        )
+        details["classification"] = (
+            exception.classification
+            if exception.classification in GMAIL_ALLOWLISTED_CLASSIFICATIONS
+            else None
+        )
+    return details
+
+
 def account_content_allowed(context: WorkspaceContext, account: GmailReceiverAccount) -> bool:
     return (
         account.tenant_id == context.tenant.id
@@ -292,16 +336,47 @@ def _oauth_failure(
     *,
     status: str = "failed",
     code: str,
+    stage: str,
+    provider_http_status: int | None = None,
+    provider_reason_code: str | None = None,
+    classification: str | None = None,
+    readonly_scope_granted: bool | None = None,
+    send_scope_granted: bool | None = None,
 ) -> None:
+    safe_provider_reason_code = (
+        provider_reason_code
+        if provider_reason_code in GMAIL_ALLOWLISTED_PROVIDER_REASON_CODES
+        else None
+    )
+    safe_classification = (
+        classification
+        if classification in GMAIL_ALLOWLISTED_CLASSIFICATIONS
+        else None
+    )
     operation.status = status
     operation.safe_error_code = code
+    operation.failure_stage = stage
+    operation.provider_http_status = provider_http_status
+    operation.provider_reason_code = safe_provider_reason_code
+    operation.provider_classification = safe_classification
+    operation.gmail_readonly_scope_granted = readonly_scope_granted
+    operation.gmail_send_scope_granted = send_scope_granted
     add_authorization_audit(
         session,
         tenant_id=operation.tenant_id,
         actor_user_id=operation.requested_by_user_id,
         action="gmail.receiver.oauth.failed",
         target_membership_id=None,
-        details={"operation_id": str(operation.id), "reason_code": code},
+        details={
+            "operation_id": str(operation.id),
+            "reason_code": code,
+            "stage": stage,
+            "provider_http_status": provider_http_status,
+            "provider_reason_code": safe_provider_reason_code,
+            "classification": safe_classification,
+            "gmail_readonly_scope_granted": readonly_scope_granted,
+            "gmail_send_scope_granted": send_scope_granted,
+        },
     )
     session.commit()
 
@@ -336,28 +411,59 @@ async def complete_gmail_oauth(
         )
     )
     if membership is None:
-        _oauth_failure(session, operation, code="oauth_membership_inactive")
+        _oauth_failure(
+            session,
+            operation,
+            code="oauth_membership_inactive",
+            stage="state_validation",
+        )
         raise GmailOAuthStateError("oauth_membership_inactive", "Workspace membership is no longer active")
     if operation.redirect_uri != provider.redirect_uri:
-        _oauth_failure(session, operation, code="oauth_configuration_changed")
+        _oauth_failure(
+            session,
+            operation,
+            code="oauth_configuration_changed",
+            stage="configuration_validation",
+        )
         raise GmailOAuthStateError("oauth_configuration_changed", "Google OAuth configuration changed; start again")
     operation.used_at = now
     operation.status = "processing"
     session.commit()
 
     if provider_error:
-        _oauth_failure(session, operation, status="denied", code="oauth_consent_denied")
+        _oauth_failure(
+            session,
+            operation,
+            status="denied",
+            code="oauth_consent_denied",
+            stage="authorization",
+            classification="authorization_denied",
+        )
         return OAuthCompletion(operation=operation, success=False, message="Google authorization was not completed")
     if code is None or not code.strip() or len(code) > 4096:
-        _oauth_failure(session, operation, code="oauth_code_missing")
+        _oauth_failure(
+            session,
+            operation,
+            code="oauth_code_missing",
+            stage="callback_validation",
+        )
         raise GmailOAuthStateError("oauth_code_missing", "Google OAuth authorization code is missing")
 
+    failure_stage = "authorization_code_exchange"
+    readonly_scope_granted: bool | None = None
+    send_scope_granted: bool | None = None
     try:
         token = await provider.exchange_code(code.strip(), redirect_uri=operation.redirect_uri)
+        granted_scopes = set(token.granted_scopes)
+        readonly_scope_granted = GMAIL_READONLY_SCOPE in granted_scopes
+        send_scope_granted = GMAIL_SEND_SCOPE in granted_scopes
+        failure_stage = "scope_validation"
         missing = GMAIL_REQUIRED_SCOPES - set(token.granted_scopes)
         if missing:
             raise GmailPartialGrantError
+        failure_stage = "mailbox_profile_lookup"
         profile = await provider.get_profile(token.access_token)
+        failure_stage = "mailbox_identity_validation"
         existing = get_receiver_by_verified_email(session, profile.email_address, for_update=True)
         reconnect = (
             session.get(GmailReceiverAccount, operation.reconnect_account_id)
@@ -375,6 +481,7 @@ async def complete_gmail_oauth(
         if existing is not None and reconnect is not None and existing.id != reconnect.id:
             raise GmailMailboxOwnershipConflictError
 
+        failure_stage = "credential_persistence"
         refresh_token = token.refresh_token
         if refresh_token is None and reconnect is not None:
             refresh_ciphertext = reconnect.refresh_token_ciphertext
@@ -417,6 +524,12 @@ async def complete_gmail_oauth(
         operation.status = "completed"
         operation.completed_at = now
         operation.safe_error_code = None
+        operation.failure_stage = None
+        operation.provider_http_status = None
+        operation.provider_reason_code = None
+        operation.provider_classification = None
+        operation.gmail_readonly_scope_granted = None
+        operation.gmail_send_scope_granted = None
         add_authorization_audit(
             session,
             tenant_id=operation.tenant_id,
@@ -429,25 +542,71 @@ async def complete_gmail_oauth(
         session.refresh(operation)
         return OAuthCompletion(operation=operation, success=True, message="Gmail receiver connected")
     except GmailPartialGrantError:
-        _oauth_failure(session, operation, code="gmail_required_scopes_missing")
+        _oauth_failure(
+            session,
+            operation,
+            code="gmail_required_scopes_missing",
+            stage="scope_validation",
+            classification="permission_insufficient",
+            readonly_scope_granted=readonly_scope_granted,
+            send_scope_granted=send_scope_granted,
+        )
         raise
     except GmailRefreshTokenMissingError:
-        _oauth_failure(session, operation, code="gmail_refresh_token_missing")
+        _oauth_failure(
+            session,
+            operation,
+            code="gmail_refresh_token_missing",
+            stage="credential_persistence",
+            readonly_scope_granted=readonly_scope_granted,
+            send_scope_granted=send_scope_granted,
+        )
         raise
     except GmailMailboxOwnershipConflictError:
-        _oauth_failure(session, operation, code="gmail_mailbox_ownership_conflict")
+        _oauth_failure(
+            session,
+            operation,
+            code="gmail_mailbox_ownership_conflict",
+            stage="mailbox_identity_validation",
+            readonly_scope_granted=readonly_scope_granted,
+            send_scope_granted=send_scope_granted,
+        )
         raise
     except (CredentialEncryptionNotConfiguredError, CredentialDecryptionError):
-        _oauth_failure(session, operation, code="credential_encryption_not_configured")
+        _oauth_failure(
+            session,
+            operation,
+            code="credential_encryption_not_configured",
+            stage="credential_persistence",
+            readonly_scope_granted=readonly_scope_granted,
+            send_scope_granted=send_scope_granted,
+        )
         raise
     except GmailProviderError as exception:
-        _oauth_failure(session, operation, code=exception.code)
+        _oauth_failure(
+            session,
+            operation,
+            code=exception.code,
+            stage=failure_stage,
+            provider_http_status=exception.http_status,
+            provider_reason_code=exception.provider_reason_code,
+            classification=exception.classification,
+            readonly_scope_granted=readonly_scope_granted,
+            send_scope_granted=send_scope_granted,
+        )
         raise
     except IntegrityError as exception:
         session.rollback()
         operation = get_oauth_operation(session, operation.id, for_update=True)
         if operation is not None:
-            _oauth_failure(session, operation, code="gmail_mailbox_ownership_conflict")
+            _oauth_failure(
+                session,
+                operation,
+                code="gmail_mailbox_ownership_conflict",
+                stage="credential_persistence",
+                readonly_scope_granted=readonly_scope_granted,
+                send_scope_granted=send_scope_granted,
+            )
         raise GmailMailboxOwnershipConflictError from exception
 
 
@@ -758,8 +917,10 @@ async def synchronize_receiver_account(
     sync_mode = "initial" if not account.history_id else "incremental"
     imported = updated = removed = 0
     capped = False
+    failure_stage = "token_refresh"
     try:
         access_token = await _access_token(session, account, provider)
+        failure_stage = f"{sync_mode}_sync"
         message_ids: list[str] = []
         deleted_ids: set[str] = set()
         checkpoint: str | None = account.history_id
@@ -855,6 +1016,22 @@ async def synchronize_receiver_account(
                 locked.initial_sync_state = "failed"
             if isinstance(exception, GmailAuthorizationRevokedError):
                 locked.connection_state = "reconnect_required"
+            add_authorization_audit(
+                session,
+                tenant_id=locked.tenant_id,
+                actor_user_id=(
+                    context.user.id
+                    if context is not None
+                    else locked.updated_by_user_id or locked.created_by_user_id
+                ),
+                action="gmail.receiver.sync.failed",
+                target_membership_id=(context.membership.id if context is not None else None),
+                details=_provider_failure_details(
+                    exception,
+                    stage=failure_stage,
+                    account=locked,
+                ),
+            )
             session.commit()
         raise
 
@@ -1043,6 +1220,19 @@ async def send_gmail_reply(
         operation.status = "failed"
         operation.safe_error_code = getattr(exception, "code", "gmail_credential_unavailable")
         operation.failed_at = _now()
+        add_authorization_audit(
+            session,
+            tenant_id=context.tenant.id,
+            actor_user_id=context.user.id,
+            action="gmail.receiver.reply.failed",
+            target_membership_id=context.membership.id,
+            details=_provider_failure_details(
+                exception,
+                stage="token_refresh",
+                operation_id=operation.id,
+                account=account,
+            ),
+        )
         session.commit()
         raise
     references = " ".join(
@@ -1111,10 +1301,36 @@ async def send_gmail_reply(
     except GmailReplyUnknownError as exception:
         operation.status = "unknown"
         operation.safe_error_code = exception.code
+        add_authorization_audit(
+            session,
+            tenant_id=context.tenant.id,
+            actor_user_id=context.user.id,
+            action="gmail.receiver.reply.failed",
+            target_membership_id=context.membership.id,
+            details=_provider_failure_details(
+                exception,
+                stage="reply",
+                operation_id=operation.id,
+                account=account,
+            ),
+        )
     except GmailProviderError as exception:
         operation.status = "failed"
         operation.safe_error_code = exception.code
         operation.failed_at = _now()
+        add_authorization_audit(
+            session,
+            tenant_id=context.tenant.id,
+            actor_user_id=context.user.id,
+            action="gmail.receiver.reply.failed",
+            target_membership_id=context.membership.id,
+            details=_provider_failure_details(
+                exception,
+                stage="reply",
+                operation_id=operation.id,
+                account=account,
+            ),
+        )
     if operation.status != "sent" or operation.safe_error_code != "gmail_reply_sync_pending":
         session.commit()
     session.refresh(operation)

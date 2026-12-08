@@ -71,6 +71,15 @@ class GmailOAuthStartResponse(BaseModel):
     data: GmailOAuthStartData
 
 
+class GmailProviderDiagnosticData(BaseModel):
+    stage: str | None = None
+    provider_http_status: int | None = None
+    provider_reason_code: str | None = None
+    classification: str | None = None
+    gmail_readonly_scope_granted: bool | None = None
+    gmail_send_scope_granted: bool | None = None
+
+
 class GmailOAuthOperationData(BaseModel):
     id: uuid.UUID
     status: str
@@ -78,6 +87,7 @@ class GmailOAuthOperationData(BaseModel):
     receiver_account_id: uuid.UUID | None
     expires_at: datetime
     completed_at: datetime | None
+    diagnostic: GmailProviderDiagnosticData | None = None
 
 
 class GmailOAuthOperationResponse(BaseModel):
@@ -217,6 +227,7 @@ class GmailReplyOperationData(BaseModel):
     sent_at: datetime | None
     created_at: datetime
     replayed: bool = False
+    diagnostic: GmailProviderDiagnosticData | None = None
 
 
 class GmailReplyOperationResponse(BaseModel):

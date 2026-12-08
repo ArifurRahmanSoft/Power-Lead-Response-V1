@@ -19,6 +19,7 @@ from app.models.gmail_receiver import (
     ReceivedMailThread,
     ReceivedMailThreadRead,
 )
+from app.models.authorization_audit import AuthorizationAudit
 from app.providers.gmail import (
     GmailAuthorizationRevokedError,
     GmailOAuthNotConfiguredError,
@@ -33,6 +34,7 @@ from app.schemas.gmail_receiver import (
     GmailOAuthCallbackResponse,
     GmailOAuthOperationData,
     GmailOAuthOperationResponse,
+    GmailProviderDiagnosticData,
     GmailOAuthStartData,
     GmailOAuthStartResponse,
     GmailReceiverAccountData,
@@ -168,6 +170,72 @@ def _account_data(account: GmailReceiverAccount, context: WorkspaceContext) -> G
     )
 
 
+def _oauth_operation_diagnostic(
+    operation: GmailOAuthOperation,
+) -> GmailProviderDiagnosticData | None:
+    if operation.failure_stage is None:
+        return None
+    return GmailProviderDiagnosticData(
+        stage=operation.failure_stage,
+        provider_http_status=operation.provider_http_status,
+        provider_reason_code=operation.provider_reason_code,
+        classification=operation.provider_classification,
+        gmail_readonly_scope_granted=operation.gmail_readonly_scope_granted,
+        gmail_send_scope_granted=operation.gmail_send_scope_granted,
+    )
+
+
+def _reply_operation_diagnostic(
+    session: Session,
+    operation: GmailReplyOperation,
+) -> GmailProviderDiagnosticData | None:
+    audits = session.scalars(
+        select(AuthorizationAudit)
+        .where(
+            AuthorizationAudit.tenant_id == operation.tenant_id,
+            AuthorizationAudit.action == "gmail.receiver.reply.failed",
+        )
+        .order_by(AuthorizationAudit.created_at.desc(), AuthorizationAudit.id.desc())
+        .limit(100)
+    ).all()
+    details = next(
+        (
+            item.details
+            for item in audits
+            if isinstance(item.details, dict)
+            and item.details.get("operation_id") == str(operation.id)
+        ),
+        None,
+    )
+    if details is None or not details.get("stage"):
+        return None
+    status_value = details.get("provider_http_status")
+    return GmailProviderDiagnosticData(
+        stage=str(details["stage"]),
+        provider_http_status=status_value if isinstance(status_value, int) else None,
+        provider_reason_code=(
+            str(details["provider_reason_code"])
+            if details.get("provider_reason_code")
+            else None
+        ),
+        classification=(
+            str(details["classification"])
+            if details.get("classification")
+            else None
+        ),
+        gmail_readonly_scope_granted=(
+            details.get("gmail_readonly_scope_granted")
+            if isinstance(details.get("gmail_readonly_scope_granted"), bool)
+            else None
+        ),
+        gmail_send_scope_granted=(
+            details.get("gmail_send_scope_granted")
+            if isinstance(details.get("gmail_send_scope_granted"), bool)
+            else None
+        ),
+    )
+
+
 def _operation_data(operation: GmailOAuthOperation) -> GmailOAuthOperationData:
     return GmailOAuthOperationData(
         id=operation.id,
@@ -176,10 +244,16 @@ def _operation_data(operation: GmailOAuthOperation) -> GmailOAuthOperationData:
         receiver_account_id=operation.resulting_account_id or operation.reconnect_account_id,
         expires_at=operation.expires_at,
         completed_at=operation.completed_at,
+        diagnostic=_oauth_operation_diagnostic(operation),
     )
 
 
-def _reply_data(operation: GmailReplyOperation, *, replayed: bool = False) -> GmailReplyOperationData:
+def _reply_data(
+    session: Session,
+    operation: GmailReplyOperation,
+    *,
+    replayed: bool = False,
+) -> GmailReplyOperationData:
     return GmailReplyOperationData(
         id=operation.id,
         receiver_account_id=operation.receiver_account_id,
@@ -190,6 +264,11 @@ def _reply_data(operation: GmailReplyOperation, *, replayed: bool = False) -> Gm
         sent_at=operation.sent_at,
         created_at=operation.created_at,
         replayed=replayed,
+        diagnostic=(
+            _reply_operation_diagnostic(session, operation)
+            if operation.status in {"failed", "unknown"}
+            else None
+        ),
     )
 
 
@@ -466,7 +545,7 @@ async def reply_received_thread(
     except Exception as exception:
         _service_error(exception)
         raise
-    return GmailReplyOperationResponse(message="Gmail reply operation processed", data=_reply_data(operation, replayed=replayed))
+    return GmailReplyOperationResponse(message="Gmail reply operation processed", data=_reply_data(session, operation, replayed=replayed))
 
 
 @inbox_router.get("/reply-operations/recover", response_model=GmailReplyRecoveryResponse)
@@ -480,7 +559,7 @@ def recover_gmail_reply(
     except Exception as exception:
         _service_error(exception)
         raise
-    return GmailReplyRecoveryResponse(data=GmailReplyRecoveryData(found=operation is not None, in_progress=operation is not None and operation.status == "sending", operation=_reply_data(operation) if operation else None))
+    return GmailReplyRecoveryResponse(data=GmailReplyRecoveryData(found=operation is not None, in_progress=operation is not None and operation.status == "sending", operation=_reply_data(session, operation) if operation else None))
 
 
 @inbox_router.get("/reply-operations/{operation_id}", response_model=GmailReplyOperationResponse)
@@ -494,4 +573,4 @@ def get_gmail_reply_operation(
     except Exception as exception:
         _service_error(exception)
         raise
-    return GmailReplyOperationResponse(data=_reply_data(operation))
+    return GmailReplyOperationResponse(data=_reply_data(session, operation))

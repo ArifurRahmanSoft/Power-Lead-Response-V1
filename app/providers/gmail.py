@@ -13,6 +13,56 @@ GMAIL_READONLY_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
 GMAIL_SEND_SCOPE = "https://www.googleapis.com/auth/gmail.send"
 GMAIL_REQUIRED_SCOPES = frozenset({GMAIL_READONLY_SCOPE, GMAIL_SEND_SCOPE})
 
+_OAUTH_ERROR_CLASSIFICATIONS: dict[str, tuple[str, str]] = {
+    "invalid_client": ("gmail_oauth_client_authentication_failed", "oauth_client_authentication_failed"),
+    "invalid_grant": ("gmail_grant_invalid", "grant_invalid"),
+    "redirect_uri_mismatch": ("gmail_oauth_redirect_uri_mismatch", "redirect_uri_mismatch"),
+    "invalid_scope": ("gmail_oauth_scope_invalid", "scope_invalid"),
+    "unauthorized_client": ("gmail_oauth_client_unauthorized", "oauth_client_unauthorized"),
+    "access_denied": ("gmail_oauth_access_denied", "authorization_denied"),
+}
+_GMAIL_REASON_CLASSIFICATIONS: dict[str, tuple[str, str]] = {
+    "accessNotConfigured": ("gmail_api_disabled", "gmail_api_disabled"),
+    "serviceDisabled": ("gmail_api_disabled", "gmail_api_disabled"),
+    "apiNotActivated": ("gmail_api_disabled", "gmail_api_disabled"),
+    "insufficientPermissions": ("gmail_permission_insufficient", "permission_insufficient"),
+    "forbidden": ("gmail_permission_insufficient", "permission_insufficient"),
+    "authError": ("gmail_grant_invalid", "grant_invalid"),
+    "invalidCredentials": ("gmail_grant_invalid", "grant_invalid"),
+    "rateLimitExceeded": ("gmail_provider_quota", "quota_limited"),
+    "userRateLimitExceeded": ("gmail_provider_quota", "quota_limited"),
+    "quotaExceeded": ("gmail_provider_quota", "quota_limited"),
+    "dailyLimitExceeded": ("gmail_provider_quota", "quota_limited"),
+    "backendError": ("gmail_provider_temporary_failure", "provider_temporary_failure"),
+    "internalError": ("gmail_provider_temporary_failure", "provider_temporary_failure"),
+}
+GMAIL_ALLOWLISTED_PROVIDER_REASON_CODES = frozenset(
+    {
+        *_OAUTH_ERROR_CLASSIFICATIONS,
+        *_GMAIL_REASON_CLASSIFICATIONS,
+        "PERMISSION_DENIED",
+        "UNAUTHENTICATED",
+        "RESOURCE_EXHAUSTED",
+        "INTERNAL",
+        "UNAVAILABLE",
+    }
+)
+GMAIL_ALLOWLISTED_CLASSIFICATIONS = frozenset(
+    {
+        "oauth_client_authentication_failed",
+        "grant_invalid",
+        "redirect_uri_mismatch",
+        "scope_invalid",
+        "oauth_client_unauthorized",
+        "authorization_denied",
+        "gmail_api_disabled",
+        "permission_insufficient",
+        "quota_limited",
+        "provider_temporary_failure",
+        "provider_rejected",
+    }
+)
+
 
 class GmailProviderError(Exception):
     code = "gmail_provider_error"
@@ -20,6 +70,8 @@ class GmailProviderError(Exception):
     http_status: int | None = None
     retryable = False
     uncertain = False
+    provider_reason_code: str | None = None
+    classification: str | None = None
 
     def __init__(
         self,
@@ -29,17 +81,21 @@ class GmailProviderError(Exception):
         http_status: int | None = None,
         retryable: bool | None = None,
         uncertain: bool | None = None,
+        provider_reason_code: str | None = None,
+        classification: str | None = None,
     ) -> None:
         super().__init__(safe_message or self.safe_message)
         if code is not None:
             self.code = code
         if safe_message is not None:
             self.safe_message = safe_message
-        self.http_status = http_status
+        self.http_status = self.__class__.http_status if http_status is None else http_status
         if retryable is not None:
             self.retryable = retryable
         if uncertain is not None:
             self.uncertain = uncertain
+        self.provider_reason_code = provider_reason_code
+        self.classification = classification
 
 
 class GmailOAuthNotConfiguredError(GmailProviderError):
@@ -378,28 +434,74 @@ class GmailProvider:
             raise GmailTemporaryError from exception
         if response.status_code < 400:
             return response
+        provider_reason_code, mapped_code, classification = _classify_google_error(
+            response.status_code,
+            _safe_error_payload(response),
+            oauth=oauth,
+        )
+        if mapped_code == "gmail_oauth_client_authentication_failed":
+            raise GmailProviderError(
+                code=mapped_code,
+                safe_message="Google rejected the OAuth client authentication",
+                http_status=response.status_code,
+                provider_reason_code=provider_reason_code,
+                classification=classification,
+            )
+        if mapped_code == "gmail_grant_invalid":
+            raise GmailAuthorizationRevokedError(
+                http_status=response.status_code,
+                provider_reason_code=provider_reason_code,
+                classification=classification,
+            )
+        if mapped_code == "gmail_api_disabled":
+            raise GmailProviderError(
+                code=mapped_code,
+                safe_message="The Gmail API is not enabled for the configured Google project",
+                http_status=response.status_code,
+                provider_reason_code=provider_reason_code,
+                classification=classification,
+            )
+        if mapped_code == "gmail_permission_insufficient":
+            raise GmailProviderError(
+                code=mapped_code,
+                safe_message="Google did not grant sufficient Gmail permission",
+                http_status=response.status_code,
+                provider_reason_code=provider_reason_code,
+                classification=classification,
+            )
+        if mapped_code == "gmail_provider_quota" or response.status_code == 429:
+            raise GmailQuotaError(
+                http_status=response.status_code,
+                provider_reason_code=provider_reason_code,
+                classification=classification or "quota_limited",
+            )
         if response.status_code == 401:
-            raise GmailAuthorizationRevokedError
-        if response.status_code == 429:
-            raise GmailQuotaError(http_status=429)
-        if response.status_code == 403:
-            try:
-                reasons = {
-                    str(item.get("reason") or "")
-                    for item in response.json().get("error", {}).get("errors", [])
-                    if isinstance(item, dict)
-                }
-            except (ValueError, AttributeError):
-                reasons = set()
-            if reasons & {"rateLimitExceeded", "userRateLimitExceeded", "quotaExceeded", "dailyLimitExceeded"}:
-                raise GmailQuotaError(http_status=403)
+            raise GmailAuthorizationRevokedError(
+                http_status=401,
+                provider_reason_code=provider_reason_code,
+                classification=classification or "grant_invalid",
+            )
         if response.status_code >= 500:
             if sending:
-                raise GmailReplyUnknownError(http_status=response.status_code)
-            raise GmailTemporaryError(http_status=response.status_code)
-        code = "gmail_oauth_rejected" if oauth else "gmail_provider_rejected"
+                raise GmailReplyUnknownError(
+                    http_status=response.status_code,
+                    provider_reason_code=provider_reason_code,
+                    classification=classification or "provider_temporary_failure",
+                )
+            raise GmailTemporaryError(
+                http_status=response.status_code,
+                provider_reason_code=provider_reason_code,
+                classification=classification or "provider_temporary_failure",
+            )
+        code = mapped_code or ("gmail_oauth_rejected" if oauth else "gmail_provider_rejected")
         message = "Google authorization was rejected" if oauth else "Google Gmail rejected the request"
-        raise GmailProviderError(code=code, safe_message=message, http_status=response.status_code)
+        raise GmailProviderError(
+            code=code,
+            safe_message=message,
+            http_status=response.status_code,
+            provider_reason_code=provider_reason_code,
+            classification=classification or "provider_rejected",
+        )
 
     @staticmethod
     def _json(response: httpx.Response) -> dict[str, Any]:
@@ -443,6 +545,61 @@ def _decode_base64url(value: str) -> bytes:
         return base64.urlsafe_b64decode(value + padding)
     except (ValueError, TypeError) as exception:
         raise ValueError("invalid base64url") from exception
+
+
+def _safe_error_payload(response: httpx.Response) -> dict[str, Any]:
+    try:
+        value = response.json()
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _classify_google_error(
+    http_status: int,
+    payload: dict[str, Any],
+    *,
+    oauth: bool,
+) -> tuple[str | None, str | None, str | None]:
+    """Return allowlisted provider metadata without retaining descriptions or response bodies."""
+    if oauth:
+        value = payload.get("error")
+        reason = value if isinstance(value, str) and value in _OAUTH_ERROR_CLASSIFICATIONS else None
+        if reason is None:
+            return None, None, None
+        code, classification = _OAUTH_ERROR_CLASSIFICATIONS[reason]
+        return reason, code, classification
+
+    error = payload.get("error")
+    if not isinstance(error, dict):
+        return None, None, None
+    reasons: list[str] = []
+    items = error.get("errors")
+    if isinstance(items, list):
+        reasons.extend(
+            str(item.get("reason"))
+            for item in items
+            if isinstance(item, dict) and item.get("reason")
+        )
+    status = error.get("status")
+    for reason in reasons:
+        if reason in _GMAIL_REASON_CLASSIFICATIONS:
+            code, classification = _GMAIL_REASON_CLASSIFICATIONS[reason]
+            return reason, code, classification
+    if isinstance(status, str):
+        status_classifications: dict[str, tuple[str | None, str]] = {
+            "PERMISSION_DENIED": (None, "provider_rejected"),
+            "UNAUTHENTICATED": ("gmail_grant_invalid", "grant_invalid"),
+            "RESOURCE_EXHAUSTED": ("gmail_provider_quota", "quota_limited"),
+            "INTERNAL": ("gmail_provider_temporary_failure", "provider_temporary_failure"),
+            "UNAVAILABLE": ("gmail_provider_temporary_failure", "provider_temporary_failure"),
+        }
+        if status in status_classifications:
+            code, classification = status_classifications[status]
+            return status, code, classification
+    if http_status == 401:
+        return None, "gmail_grant_invalid", "grant_invalid"
+    return None, None, None
 
 
 gmail_provider = GmailProvider()

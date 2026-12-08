@@ -6,6 +6,7 @@ from urllib.parse import parse_qs, urlsplit
 import uuid
 
 from fastapi.testclient import TestClient
+import pytest
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -26,9 +27,11 @@ from app.providers.gmail import (
     GmailHistoryExpiredError,
     GmailHistoryPage,
     GmailProfile,
+    GmailProviderError,
     GmailReplyResult,
     GmailReplyUnknownError,
     GmailToken,
+    _classify_google_error,
     get_gmail_provider,
 )
 from app.utils.credential_encryption import decrypt_credential, encrypt_credential
@@ -102,6 +105,8 @@ class MockGmailProvider:
         self.attachment = b"fixture data"
         self.reply_calls: list[dict[str, object]] = []
         self.unknown_reply = False
+        self.exchange_error: GmailProviderError | None = None
+        self.profile_error: GmailProviderError | None = None
 
     def configuration_diagnostic(self) -> dict[str, bool]:
         return {
@@ -118,6 +123,8 @@ class MockGmailProvider:
     async def exchange_code(self, code: str, *, redirect_uri: str) -> GmailToken:
         assert code == "fixture-code"
         assert redirect_uri == self.redirect_uri
+        if self.exchange_error is not None:
+            raise self.exchange_error
         return GmailToken(
             access_token="fixture-access-token",
             refresh_token=self.refresh_token,
@@ -131,6 +138,8 @@ class MockGmailProvider:
 
     async def get_profile(self, access_token: str) -> GmailProfile:
         assert access_token in {"fixture-access-token", "refreshed-access"}
+        if self.profile_error is not None:
+            raise self.profile_error
         return GmailProfile(email_address=self.email, history_id="history-final")
 
     async def list_messages(self, access_token: str, **kwargs):
@@ -231,6 +240,180 @@ def test_oauth_connect_encrypts_credentials_and_rejects_replay(
     assert "token" not in response.text.lower()
 
 
+@pytest.mark.parametrize(
+    ("http_status", "payload", "oauth", "expected"),
+    [
+        (401, {"error": "invalid_client", "error_description": "must not be retained"}, True, ("invalid_client", "gmail_oauth_client_authentication_failed", "oauth_client_authentication_failed")),
+        (400, {"error": "invalid_grant", "error_description": "must not be retained"}, True, ("invalid_grant", "gmail_grant_invalid", "grant_invalid")),
+        (403, {"error": {"errors": [{"reason": "accessNotConfigured"}], "message": "must not be retained"}}, False, ("accessNotConfigured", "gmail_api_disabled", "gmail_api_disabled")),
+        (403, {"error": {"errors": [{"reason": "insufficientPermissions"}], "message": "must not be retained"}}, False, ("insufficientPermissions", "gmail_permission_insufficient", "permission_insufficient")),
+        (403, {"error": {"status": "PERMISSION_DENIED", "message": "must not be retained"}}, False, ("PERMISSION_DENIED", None, "provider_rejected")),
+        (400, {"error": "unrecognized_provider_detail", "error_description": "must not be retained"}, True, (None, None, None)),
+    ],
+)
+def test_google_error_classification_is_allowlisted(
+    http_status: int,
+    payload: dict[str, object],
+    oauth: bool,
+    expected: tuple[str | None, str | None, str | None],
+) -> None:
+    assert _classify_google_error(http_status, payload, oauth=oauth) == expected
+
+
+def test_oauth_operation_reports_safe_exchange_and_profile_diagnostics(
+    client: TestClient,
+    database_session: Session,
+) -> None:
+    _, _, _, headers = owner_setup(client, database_session)
+    provider = MockGmailProvider()
+    provider.exchange_error = GmailProviderError(
+        code="gmail_oauth_client_authentication_failed",
+        safe_message="Google rejected the OAuth client authentication",
+        http_status=401,
+        provider_reason_code="invalid_client",
+        classification="oauth_client_authentication_failed",
+    )
+    with override_provider(provider):
+        started = client.post(
+            "/api/mail/receiver-accounts/connect/initiate",
+            headers=headers,
+            json={},
+        ).json()["data"]
+        pending_operation = client.get(
+            f"/api/mail/receiver-accounts/connect/operations/{started['operation_id']}",
+            headers=headers,
+        )
+        state = parse_qs(urlsplit(started["authorization_url"]).query)["state"][0]
+        failed = client.get(
+            "/api/integrations/google/gmail/oauth/callback",
+            params={"state": state, "code": "fixture-code"},
+        )
+        operation = client.get(
+            f"/api/mail/receiver-accounts/connect/operations/{started['operation_id']}",
+            headers=headers,
+        )
+
+        provider.exchange_error = None
+        provider.profile_error = GmailProviderError(
+            code="gmail_permission_insufficient",
+            safe_message="Google did not grant sufficient Gmail permission",
+            http_status=403,
+            provider_reason_code="insufficientPermissions",
+            classification="permission_insufficient",
+        )
+        profile_started = client.post(
+            "/api/mail/receiver-accounts/connect/initiate",
+            headers=headers,
+            json={},
+        ).json()["data"]
+        profile_state = parse_qs(urlsplit(profile_started["authorization_url"]).query)["state"][0]
+        profile_failed = client.get(
+            "/api/integrations/google/gmail/oauth/callback",
+            params={"state": profile_state, "code": "fixture-code"},
+        )
+        profile_operation = client.get(
+            f"/api/mail/receiver-accounts/connect/operations/{profile_started['operation_id']}",
+            headers=headers,
+        )
+
+    assert pending_operation.status_code == 200
+    assert "diagnostic" in pending_operation.json()["data"]
+    assert pending_operation.json()["data"]["diagnostic"] is None
+    assert failed.status_code == 502
+    assert failed.json()["detail"] == {
+        "code": "gmail_oauth_client_authentication_failed",
+        "message": "Google rejected the OAuth client authentication",
+    }
+    exchange_diagnostic = operation.json()["data"]["diagnostic"]
+    assert exchange_diagnostic == {
+        "stage": "authorization_code_exchange",
+        "provider_http_status": 401,
+        "provider_reason_code": "invalid_client",
+        "classification": "oauth_client_authentication_failed",
+        "gmail_readonly_scope_granted": None,
+        "gmail_send_scope_granted": None,
+    }
+    assert profile_failed.status_code == 502
+    profile_diagnostic = profile_operation.json()["data"]["diagnostic"]
+    assert profile_diagnostic["stage"] == "mailbox_profile_lookup"
+    assert profile_diagnostic["provider_http_status"] == 403
+    assert profile_diagnostic["provider_reason_code"] == "insufficientPermissions"
+    assert profile_diagnostic["classification"] == "permission_insufficient"
+    assert profile_diagnostic["gmail_readonly_scope_granted"] is True
+    assert profile_diagnostic["gmail_send_scope_granted"] is True
+    assert "must not be retained" not in operation.text
+    assert "must not be retained" not in profile_operation.text
+    database_session.expire_all()
+    stored_exchange = database_session.get(
+        GmailOAuthOperation,
+        uuid.UUID(started["operation_id"]),
+    )
+    assert stored_exchange is not None
+    assert stored_exchange.failure_stage == "authorization_code_exchange"
+    assert stored_exchange.provider_http_status == 401
+    assert stored_exchange.provider_reason_code == "invalid_client"
+    assert stored_exchange.provider_classification == "oauth_client_authentication_failed"
+    assert stored_exchange.gmail_readonly_scope_granted is None
+    assert stored_exchange.gmail_send_scope_granted is None
+
+    stored_profile = database_session.get(
+        GmailOAuthOperation,
+        uuid.UUID(profile_started["operation_id"]),
+    )
+    assert stored_profile is not None
+    assert stored_profile.failure_stage == "mailbox_profile_lookup"
+    assert stored_profile.provider_http_status == 403
+    assert stored_profile.provider_reason_code == "insufficientPermissions"
+    assert stored_profile.provider_classification == "permission_insufficient"
+    assert stored_profile.gmail_readonly_scope_granted is True
+    assert stored_profile.gmail_send_scope_granted is True
+
+
+def test_generic_profile_rejection_persists_stage_without_inventing_reason(
+    client: TestClient,
+    database_session: Session,
+) -> None:
+    _, _, _, headers = owner_setup(client, database_session)
+    provider = MockGmailProvider()
+    provider.profile_error = GmailProviderError(
+        code="gmail_provider_rejected",
+        safe_message="Google Gmail rejected the request",
+        http_status=403,
+        provider_reason_code="unrecognized_provider_detail",
+        classification="provider_rejected",
+    )
+    with override_provider(provider):
+        started = client.post(
+            "/api/mail/receiver-accounts/connect/initiate",
+            headers=headers,
+            json={},
+        ).json()["data"]
+        state = parse_qs(urlsplit(started["authorization_url"]).query)["state"][0]
+        callback = client.get(
+            "/api/integrations/google/gmail/oauth/callback",
+            params={"state": state, "code": "fixture-code"},
+        )
+        status_response = client.get(
+            f"/api/mail/receiver-accounts/connect/operations/{started['operation_id']}",
+            headers=headers,
+        )
+
+    assert callback.status_code == 502
+    assert callback.json()["detail"] == {
+        "code": "gmail_provider_rejected",
+        "message": "Google Gmail rejected the request",
+    }
+    assert status_response.status_code == 200
+    assert status_response.json()["data"]["diagnostic"] == {
+        "stage": "mailbox_profile_lookup",
+        "provider_http_status": 403,
+        "provider_reason_code": None,
+        "classification": "provider_rejected",
+        "gmail_readonly_scope_granted": True,
+        "gmail_send_scope_granted": True,
+    }
+
+
 def test_partial_grant_and_cross_workspace_mailbox_conflict_are_safe(
     client: TestClient,
     database_session: Session,
@@ -264,9 +447,19 @@ def test_partial_grant_and_cross_workspace_mailbox_conflict_are_safe(
             "/api/integrations/google/gmail/oauth/callback",
             params={"state": partial_state, "code": "fixture-code"},
         )
+        partial_operation = client.get(
+            f"/api/mail/receiver-accounts/connect/operations/{partial_start['operation_id']}",
+            headers=second_headers,
+        )
 
     assert conflict.status_code == 409
     assert partial.status_code == 400
+    assert partial_operation.json()["data"]["diagnostic"]["stage"] == "scope_validation"
+    assert partial_operation.json()["data"]["diagnostic"]["classification"] == "permission_insufficient"
+    assert {
+        partial_operation.json()["data"]["diagnostic"]["gmail_readonly_scope_granted"],
+        partial_operation.json()["data"]["diagnostic"]["gmail_send_scope_granted"],
+    } == {False, True}
     assert database_session.scalar(select(func.count(GmailReceiverAccount.id))) == 1
 
 
@@ -521,8 +714,10 @@ def test_reply_is_threaded_idempotent_and_unknown_is_recoverable(
     assert provider.reply_calls[0]["in_reply_to"] == "<message-1@example.com>"
     assert unknown.json()["data"]["status"] == "unknown"
     assert recovered.json()["data"]["operation"]["status"] == "unknown"
+    assert recovered.json()["data"]["operation"]["diagnostic"]["stage"] == "reply"
     assert reconciled_sync.status_code == 200
     assert reconciled.json()["data"]["operation"]["status"] == "sent"
+    assert reconciled.json()["data"]["operation"]["diagnostic"] is None
 
 
 def test_disconnect_preserves_history_and_reconnect_preserves_refresh_token(
