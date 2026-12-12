@@ -47,6 +47,9 @@ from app.schemas.gmail_receiver import (
     GmailReplyRecoveryResponse,
     GmailReplyRequest,
     GmailSyncData,
+    GmailSyncFailureData,
+    GmailSyncFailureDiagnosticData,
+    GmailSyncFailureResponse,
     GmailSyncResponse,
     MailParticipant,
     ReceivedMailAttachmentData,
@@ -248,6 +251,29 @@ def _operation_data(operation: GmailOAuthOperation) -> GmailOAuthOperationData:
     )
 
 
+def _sync_failure_data(account: GmailReceiverAccount) -> GmailSyncFailureData:
+    diagnostic = None
+    if (
+        account.last_sync_failure_stage
+        and account.last_sync_failure_trigger
+        and account.last_sync_failure_code
+        and account.last_sync_failed_at
+    ):
+        diagnostic = GmailSyncFailureDiagnosticData(
+            stage=account.last_sync_failure_stage,
+            trigger=account.last_sync_failure_trigger,
+            safe_error_code=account.last_sync_failure_code,
+            provider_http_status=account.last_sync_provider_http_status,
+            provider_reason_code=account.last_sync_provider_reason_code,
+            classification=account.last_sync_provider_classification,
+            failed_at=account.last_sync_failed_at,
+        )
+    return GmailSyncFailureData(
+        receiver_account_id=account.id,
+        diagnostic=diagnostic,
+    )
+
+
 def _reply_data(
     session: Session,
     operation: GmailReplyOperation,
@@ -385,6 +411,26 @@ def list_gmail_receivers(
 ) -> GmailReceiverAccountPageResponse:
     result = receiver_accounts(session, context, page=page, size=size, include_disconnected=include_disconnected)
     return GmailReceiverAccountPageResponse(data=GmailReceiverAccountPageData(items=[_account_data(item, context) for item in result.items], page=page, size=size, total=result.total, pages=pages(result.total, size)))
+
+
+@account_router.get(
+    "/{account_id}/sync-diagnostic",
+    response_model=GmailSyncFailureResponse,
+)
+def get_gmail_sync_diagnostic(
+    account_id: uuid.UUID,
+    context: Annotated[
+        WorkspaceContext,
+        Depends(require_permission(PermissionKey.MAIL_RECEIVERS_MANAGE)),
+    ],
+    session: Annotated[Session, Depends(get_db)],
+) -> GmailSyncFailureResponse:
+    try:
+        account = receiver_account_for_context(session, context, account_id)
+    except Exception as exception:
+        _service_error(exception)
+        raise
+    return GmailSyncFailureResponse(data=_sync_failure_data(account))
 
 
 @account_router.get("/{account_id}", response_model=GmailReceiverAccountResponse)

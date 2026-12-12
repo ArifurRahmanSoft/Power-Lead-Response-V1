@@ -1,7 +1,10 @@
 import base64
+import asyncio
 from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+import json
+import logging
 from urllib.parse import parse_qs, urlsplit
 import uuid
 
@@ -24,6 +27,7 @@ from app.models.role import Permission, Role
 from app.models.user import User
 from app.providers.gmail import (
     GMAIL_REQUIRED_SCOPES,
+    GmailAuthorizationRevokedError,
     GmailHistoryExpiredError,
     GmailHistoryPage,
     GmailProfile,
@@ -34,6 +38,7 @@ from app.providers.gmail import (
     _classify_google_error,
     get_gmail_provider,
 )
+from app.services.gmail_receiver_service import synchronize_receiver_account
 from app.utils.credential_encryption import decrypt_credential, encrypt_credential
 from app.utils.password import hash_password
 from tests.test_sender_accounts import PASSWORD, login, make_workspace_user, owner_setup
@@ -100,13 +105,14 @@ class MockGmailProvider:
         self.refresh_token: str | None = "fixture-refresh-token"
         self.scopes = tuple(sorted(GMAIL_REQUIRED_SCOPES))
         self.messages: dict[str, dict[str, object]] = {}
-        self.pages: list[tuple[tuple[str, ...], str | None]] = [((), None)]
+        self.pages: list[tuple[tuple[str, ...], str | None] | Exception] = [((), None)]
         self.history_pages: list[GmailHistoryPage | Exception] = []
         self.attachment = b"fixture data"
         self.reply_calls: list[dict[str, object]] = []
         self.unknown_reply = False
         self.exchange_error: GmailProviderError | None = None
         self.profile_error: GmailProviderError | None = None
+        self.refresh_error: GmailProviderError | None = None
 
     def configuration_diagnostic(self) -> dict[str, bool]:
         return {
@@ -134,6 +140,8 @@ class MockGmailProvider:
 
     async def refresh_access_token(self, refresh_token: str) -> GmailToken:
         assert refresh_token == "fixture-refresh-token"
+        if self.refresh_error is not None:
+            raise self.refresh_error
         return GmailToken("refreshed-access", None, 3600, self.scopes)
 
     async def get_profile(self, access_token: str) -> GmailProfile:
@@ -144,7 +152,10 @@ class MockGmailProvider:
 
     async def list_messages(self, access_token: str, **kwargs):
         del access_token, kwargs
-        return self.pages.pop(0)
+        page = self.pages.pop(0)
+        if isinstance(page, Exception):
+            raise page
+        return page
 
     async def list_history(self, access_token: str, **kwargs):
         del access_token, kwargs
@@ -247,6 +258,8 @@ def test_oauth_connect_encrypts_credentials_and_rejects_replay(
         (400, {"error": "invalid_grant", "error_description": "must not be retained"}, True, ("invalid_grant", "gmail_grant_invalid", "grant_invalid")),
         (403, {"error": {"errors": [{"reason": "accessNotConfigured"}], "message": "must not be retained"}}, False, ("accessNotConfigured", "gmail_api_disabled", "gmail_api_disabled")),
         (403, {"error": {"errors": [{"reason": "insufficientPermissions"}], "message": "must not be retained"}}, False, ("insufficientPermissions", "gmail_permission_insufficient", "permission_insufficient")),
+        (403, {"error": {"errors": [{"reason": "quotaExceeded"}], "message": "must not be retained"}}, False, ("quotaExceeded", "gmail_provider_quota", "quota_limited")),
+        (503, {"error": {"errors": [{"reason": "backendError"}], "message": "must not be retained"}}, False, ("backendError", "gmail_provider_temporary_failure", "provider_temporary_failure")),
         (403, {"error": {"status": "PERMISSION_DENIED", "message": "must not be retained"}}, False, ("PERMISSION_DENIED", None, "provider_rejected")),
         (400, {"error": "unrecognized_provider_detail", "error_description": "must not be retained"}, True, (None, None, None)),
     ],
@@ -520,11 +533,16 @@ def test_expired_history_cursor_uses_bounded_resync_without_duplicates(
         provider.history_pages = [GmailHistoryExpiredError()]
         provider.pages = [(('message-1',), None)]
         second = client.post(f"/api/mail/receiver-accounts/{account.id}/sync", headers=headers)
+        diagnostic = client.get(
+            f"/api/mail/receiver-accounts/{account.id}/sync-diagnostic",
+            headers=headers,
+        )
 
     assert first.status_code == 200
     assert second.status_code == 200
     assert second.json()["data"]["sync_mode"] == "bounded_resync"
     assert second.json()["data"]["updated_messages"] == 1
+    assert diagnostic.json()["data"]["diagnostic"] is None
     assert database_session.scalar(select(func.count(ReceivedMailMessage.id))) == 1
 
 
@@ -568,6 +586,185 @@ def test_incremental_checkpoint_paginates_and_active_lease_blocks_overlap(
     assert database_session.get(GmailReceiverAccount, account.id).history_id == "history-3"
     assert database_session.scalar(select(func.count(ReceivedMailMessage.id))) == 3
     assert overlap.status_code == 409
+
+
+def test_initial_sync_failure_persists_manager_only_diagnostic(
+    client: TestClient,
+    database_session: Session,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    roles, tenant, _, headers = owner_setup(client, database_session)
+    provider = MockGmailProvider()
+    provider.pages = [
+        GmailProviderError(
+            code="gmail_provider_quota",
+            safe_message="Google Gmail quota is temporarily unavailable",
+            http_status=429,
+            retryable=True,
+            provider_reason_code="quotaExceeded",
+            classification="quota_limited",
+        )
+    ]
+    caplog.set_level(logging.WARNING, logger="app.services.gmail_receiver_service")
+    with override_provider(provider):
+        account = _connect(client, database_session, headers, provider)
+        failed = client.post(
+            f"/api/mail/receiver-accounts/{account.id}/sync",
+            headers=headers,
+        )
+        diagnostic = client.get(
+            f"/api/mail/receiver-accounts/{account.id}/sync-diagnostic",
+            headers=headers,
+        )
+
+    _, readonly = make_workspace_user(
+        database_session,
+        roles[RoleKey.READONLY],
+        "gmail-sync-reader",
+        tenant=tenant,
+    )
+    denied = client.get(
+        f"/api/mail/receiver-accounts/{account.id}/sync-diagnostic",
+        headers=login(client, readonly),
+    )
+    _, other_owner = make_workspace_user(
+        database_session,
+        roles[RoleKey.OWNER],
+        "gmail-sync-other-tenant",
+    )
+    isolated = client.get(
+        f"/api/mail/receiver-accounts/{account.id}/sync-diagnostic",
+        headers=login(client, other_owner),
+    )
+
+    assert failed.status_code == 503
+    assert diagnostic.status_code == 200
+    assert diagnostic.json()["data"]["diagnostic"] == {
+        "stage": "initial_sync.message_list",
+        "trigger": "manual",
+        "safe_error_code": "gmail_provider_quota",
+        "provider_http_status": 429,
+        "provider_reason_code": "quotaExceeded",
+        "classification": "quota_limited",
+        "failed_at": diagnostic.json()["data"]["diagnostic"]["failed_at"],
+    }
+    assert denied.status_code == 403
+    assert isolated.status_code == 404
+    assert "diagnostic" not in client.get(
+        f"/api/mail/receiver-accounts/{account.id}",
+        headers=headers,
+    ).json()["data"]
+    database_session.expire_all()
+    stored = database_session.get(GmailReceiverAccount, account.id)
+    assert stored is not None
+    assert stored.last_sync_failure_stage == "initial_sync.message_list"
+    assert stored.last_sync_failure_trigger == "manual"
+    assert stored.last_sync_provider_http_status == 429
+    assert stored.last_sync_provider_reason_code == "quotaExceeded"
+    assert stored.last_sync_provider_classification == "quota_limited"
+    record = next(
+        item
+        for item in caplog.records
+        if item.message.startswith("gmail_receiver_sync_failed ")
+    )
+    log_data = json.loads(record.message.split(" ", 1)[1])
+    assert log_data["stage"] == "initial_sync.message_list"
+    assert log_data["provider_reason_code"] == "quotaExceeded"
+    assert "fixture-refresh-token" not in record.message
+    assert "receiver@example.com" not in record.message
+
+
+def test_incremental_sync_failure_records_specific_provider_operation(
+    client: TestClient,
+    database_session: Session,
+) -> None:
+    _, _, _, headers = owner_setup(client, database_session)
+    provider = MockGmailProvider()
+    with override_provider(provider):
+        account = _connect(client, database_session, headers, provider)
+        assert client.post(
+            f"/api/mail/receiver-accounts/{account.id}/sync",
+            headers=headers,
+        ).status_code == 200
+        provider.history_pages = [
+            GmailProviderError(
+                code="gmail_permission_insufficient",
+                safe_message="Google did not grant sufficient Gmail permission",
+                http_status=403,
+                provider_reason_code="insufficientPermissions",
+                classification="permission_insufficient",
+            )
+        ]
+        failed = client.post(
+            f"/api/mail/receiver-accounts/{account.id}/sync",
+            headers=headers,
+        )
+        diagnostic = client.get(
+            f"/api/mail/receiver-accounts/{account.id}/sync-diagnostic",
+            headers=headers,
+        )
+
+    assert failed.status_code == 502
+    assert diagnostic.json()["data"]["diagnostic"]["stage"] == "incremental_sync.history_list"
+    assert diagnostic.json()["data"]["diagnostic"]["provider_http_status"] == 403
+    assert diagnostic.json()["data"]["diagnostic"]["provider_reason_code"] == "insufficientPermissions"
+    assert diagnostic.json()["data"]["diagnostic"]["classification"] == "permission_insufficient"
+
+
+def test_scheduled_sync_refresh_failure_is_persisted_without_credentials(
+    client: TestClient,
+    database_session: Session,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _, _, _, headers = owner_setup(client, database_session)
+    provider = MockGmailProvider()
+    with override_provider(provider):
+        account = _connect(client, database_session, headers, provider)
+    database_session.expire_all()
+    stored = database_session.get(GmailReceiverAccount, account.id)
+    assert stored is not None
+    stored.token_expires_at = datetime.now(timezone.utc) - timedelta(minutes=5)
+    database_session.commit()
+    provider.refresh_error = GmailAuthorizationRevokedError(
+        http_status=400,
+        provider_reason_code="invalid_grant",
+        classification="grant_invalid",
+    )
+    caplog.set_level(logging.WARNING, logger="app.services.gmail_receiver_service")
+
+    with pytest.raises(GmailAuthorizationRevokedError):
+        asyncio.run(
+            synchronize_receiver_account(
+                database_session,
+                None,
+                account.id,
+                provider,
+                manual=False,
+            )
+        )
+
+    diagnostic = client.get(
+        f"/api/mail/receiver-accounts/{account.id}/sync-diagnostic",
+        headers=headers,
+    )
+    assert diagnostic.status_code == 200
+    assert diagnostic.json()["data"]["diagnostic"]["stage"] == "token_refresh"
+    assert diagnostic.json()["data"]["diagnostic"]["trigger"] == "scheduled"
+    assert diagnostic.json()["data"]["diagnostic"]["safe_error_code"] == "gmail_reconnect_required"
+    assert diagnostic.json()["data"]["diagnostic"]["provider_http_status"] == 400
+    assert diagnostic.json()["data"]["diagnostic"]["provider_reason_code"] == "invalid_grant"
+    assert diagnostic.json()["data"]["diagnostic"]["classification"] == "grant_invalid"
+    database_session.expire_all()
+    stored = database_session.get(GmailReceiverAccount, account.id)
+    assert stored is not None
+    assert stored.connection_state == "reconnect_required"
+    record = next(
+        item
+        for item in caplog.records
+        if item.message.startswith("gmail_receiver_sync_failed ")
+    )
+    assert "fixture-refresh-token" not in record.message
+    assert "fixture-access-token" not in record.message
 
 
 def test_account_content_private_to_connector_and_tenant_isolated(

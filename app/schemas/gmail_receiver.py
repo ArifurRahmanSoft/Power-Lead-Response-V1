@@ -124,6 +124,27 @@ class GmailSyncResponse(BaseModel):
     data: GmailSyncData
 
 
+class GmailSyncFailureDiagnosticData(BaseModel):
+    stage: str
+    trigger: str
+    safe_error_code: str
+    provider_http_status: int | None = None
+    provider_reason_code: str | None = None
+    classification: str | None = None
+    failed_at: datetime
+
+
+class GmailSyncFailureData(BaseModel):
+    receiver_account_id: uuid.UUID
+    diagnostic: GmailSyncFailureDiagnosticData | None = None
+
+
+class GmailSyncFailureResponse(BaseModel):
+    success: bool = True
+    message: str = "Gmail synchronization diagnostic retrieved"
+    data: GmailSyncFailureData
+
+
 class MailParticipant(BaseModel):
     name: str | None = None
     email: str

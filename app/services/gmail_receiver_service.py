@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import json
+import logging
 import secrets
 import uuid
 from dataclasses import dataclass
@@ -66,6 +67,9 @@ from app.utils.credential_encryption import (
     decrypt_credential,
     encrypt_credential,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 class GmailReceiverNotFoundError(Exception):
@@ -163,6 +167,11 @@ def _aware(value: datetime) -> datetime:
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
 
 
+def _sync_provider_stage(sync_mode: str, operation: str) -> str:
+    prefix = f"{sync_mode}_sync" if sync_mode in {"initial", "incremental"} else sync_mode
+    return f"{prefix}.{operation}"
+
+
 def _state_hash(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
@@ -180,12 +189,19 @@ def _provider_failure_details(
     account: GmailReceiverAccount | None = None,
 ) -> dict[str, Any]:
     granted = set(account.granted_scopes) if account is not None else set()
+    safe_error_code = str(getattr(exception, "code", "gmail_provider_failure"))[:80]
+    classification: str | None = None
+    if isinstance(exception, GmailPartialGrantError):
+        safe_error_code = "gmail_required_scopes_missing"
+        classification = "permission_insufficient"
+    elif isinstance(exception, (CredentialDecryptionError, CredentialEncryptionNotConfiguredError)):
+        safe_error_code = "connected_credential_unavailable"
     details: dict[str, Any] = {
         "stage": stage,
-        "reason_code": getattr(exception, "code", "gmail_provider_failure"),
+        "reason_code": safe_error_code,
         "provider_http_status": None,
         "provider_reason_code": None,
-        "classification": None,
+        "classification": classification,
         "gmail_readonly_scope_granted": (
             GMAIL_READONLY_SCOPE in granted if account is not None else None
         ),
@@ -920,7 +936,6 @@ async def synchronize_receiver_account(
     failure_stage = "token_refresh"
     try:
         access_token = await _access_token(session, account, provider)
-        failure_stage = f"{sync_mode}_sync"
         message_ids: list[str] = []
         deleted_ids: set[str] = set()
         checkpoint: str | None = account.history_id
@@ -929,6 +944,7 @@ async def synchronize_receiver_account(
             page_token: str | None = account.sync_page_token
             try:
                 while True:
+                    failure_stage = "incremental_sync.history_list"
                     history = await provider.list_history(
                         access_token,
                         start_history_id=account.history_id,
@@ -952,6 +968,7 @@ async def synchronize_receiver_account(
         if not account.history_id or sync_mode == "bounded_resync":
             page_token = None
             while len(message_ids) < settings.gmail_initial_sync_message_cap:
+                failure_stage = _sync_provider_stage(sync_mode, "message_list")
                 ids, page_token = await provider.list_messages(
                     access_token,
                     query=f"in:inbox newer_than:{settings.gmail_initial_sync_days}d",
@@ -966,7 +983,9 @@ async def synchronize_receiver_account(
         if sync_mode in {"initial", "bounded_resync"}:
             unique_message_ids = unique_message_ids[: settings.gmail_initial_sync_message_cap]
         for message_id in unique_message_ids:
+            failure_stage = _sync_provider_stage(sync_mode, "message_get")
             payload = await provider.get_message(access_token, message_id)
+            failure_stage = _sync_provider_stage(sync_mode, "message_persist")
             _, created = _upsert_message(session, account, payload)
             imported += int(created)
             updated += int(not created)
@@ -982,6 +1001,7 @@ async def synchronize_receiver_account(
                     message.provider_available = False
                     message.provider_removed_at = _now()
                     removed += 1
+        failure_stage = _sync_provider_stage(sync_mode, "profile_lookup")
         profile = await provider.get_profile(access_token)
         if sync_mode == "incremental" and continuation_token:
             account.sync_page_token = continuation_token
@@ -1009,9 +1029,22 @@ async def synchronize_receiver_account(
             select(GmailReceiverAccount).where(GmailReceiverAccount.id == account_id).with_for_update()
         )
         if locked is not None and locked.sync_lease_token == lease:
+            failure_details = _provider_failure_details(
+                exception,
+                stage=failure_stage,
+                account=locked,
+            )
+            failed_at = _now()
             locked.sync_lease_token = None
             locked.sync_lease_expires_at = None
-            locked.last_sync_error_code = getattr(exception, "code", "gmail_sync_failed")
+            locked.last_sync_error_code = str(failure_details["reason_code"])
+            locked.last_sync_failure_code = str(failure_details["reason_code"])
+            locked.last_sync_failure_stage = str(failure_details["stage"])
+            locked.last_sync_failure_trigger = "manual" if manual else "scheduled"
+            locked.last_sync_provider_http_status = failure_details["provider_http_status"]
+            locked.last_sync_provider_reason_code = failure_details["provider_reason_code"]
+            locked.last_sync_provider_classification = failure_details["classification"]
+            locked.last_sync_failed_at = failed_at
             if locked.initial_sync_state == "in_progress":
                 locked.initial_sync_state = "failed"
             if isinstance(exception, GmailAuthorizationRevokedError):
@@ -1026,10 +1059,28 @@ async def synchronize_receiver_account(
                 ),
                 action="gmail.receiver.sync.failed",
                 target_membership_id=(context.membership.id if context is not None else None),
-                details=_provider_failure_details(
-                    exception,
-                    stage=failure_stage,
-                    account=locked,
+                details={
+                    **failure_details,
+                    "trigger": locked.last_sync_failure_trigger,
+                    "failed_at": failed_at.isoformat(),
+                },
+            )
+            logger.warning(
+                "gmail_receiver_sync_failed %s",
+                json.dumps(
+                    {
+                        "event": "gmail_receiver_sync_failed",
+                        "tenant_id": str(locked.tenant_id),
+                        "account_id": str(locked.id),
+                        "trigger": locked.last_sync_failure_trigger,
+                        "stage": locked.last_sync_failure_stage,
+                        "safe_error_code": locked.last_sync_failure_code,
+                        "provider_http_status": locked.last_sync_provider_http_status,
+                        "provider_reason_code": locked.last_sync_provider_reason_code,
+                        "classification": locked.last_sync_provider_classification,
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
                 ),
             )
             session.commit()
