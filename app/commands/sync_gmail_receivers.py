@@ -46,7 +46,8 @@ async def run(account_id: uuid.UUID | None) -> int:
                 print(
                     f"account={current_id} mode={result.sync_mode} "
                     f"imported={result.imported_messages} updated={result.updated_messages} "
-                    f"removed={result.removed_messages} capped={str(result.capped).lower()}"
+                    f"removed={result.removed_messages} missing={result.missing_messages} "
+                    f"capped={str(result.capped).lower()}"
                 )
             except Exception as exception:
                 failures += 1

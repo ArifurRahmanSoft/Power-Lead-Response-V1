@@ -115,6 +115,12 @@ class GmailHistoryExpiredError(GmailProviderError):
     http_status = 404
 
 
+class GmailMessageNotFoundError(GmailProviderError):
+    code = "gmail_message_no_longer_available"
+    safe_message = "A Gmail message is no longer available"
+    http_status = 404
+
+
 class GmailQuotaError(GmailProviderError):
     code = "gmail_provider_quota"
     safe_message = "Google Gmail quota is temporarily unavailable"
@@ -327,12 +333,20 @@ class GmailProvider:
         )
 
     async def get_message(self, access_token: str, message_id: str) -> dict[str, Any]:
-        response = await self._request(
-            "GET",
-            f"{self.api_base}/messages/{message_id}",
-            token=access_token,
-            params={"format": "full"},
-        )
+        try:
+            response = await self._request(
+                "GET",
+                f"{self.api_base}/messages/{message_id}",
+                token=access_token,
+                params={"format": "full"},
+            )
+        except GmailProviderError as exception:
+            if exception.http_status == 404:
+                raise GmailMessageNotFoundError(
+                    provider_reason_code=exception.provider_reason_code,
+                    classification=exception.classification,
+                ) from exception
+            raise
         return self._json(response)
 
     async def get_attachment(self, access_token: str, message_id: str, attachment_id: str) -> bytes:

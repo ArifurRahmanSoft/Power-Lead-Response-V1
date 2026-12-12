@@ -113,6 +113,7 @@ class GmailSyncData(BaseModel):
     imported_messages: int
     updated_messages: int
     removed_messages: int
+    missing_messages: int
     capped: bool
     initial_sync_state: str
     last_successful_sync_at: datetime

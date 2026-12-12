@@ -21,6 +21,7 @@ from app.models.gmail_receiver import (
     GmailReplyOperation,
     ReceivedMailMessage,
 )
+from app.models.authorization_audit import AuthorizationAudit
 from app.models.lead import Lead
 from app.models.membership import MembershipPermission, TenantMembership
 from app.models.role import Permission, Role
@@ -30,7 +31,9 @@ from app.providers.gmail import (
     GmailAuthorizationRevokedError,
     GmailHistoryExpiredError,
     GmailHistoryPage,
+    GmailMessageNotFoundError,
     GmailProfile,
+    GmailProvider,
     GmailProviderError,
     GmailReplyResult,
     GmailReplyUnknownError,
@@ -105,6 +108,8 @@ class MockGmailProvider:
         self.refresh_token: str | None = "fixture-refresh-token"
         self.scopes = tuple(sorted(GMAIL_REQUIRED_SCOPES))
         self.messages: dict[str, dict[str, object]] = {}
+        self.message_errors: dict[str, Exception] = {}
+        self.get_message_calls: list[str] = []
         self.pages: list[tuple[tuple[str, ...], str | None] | Exception] = [((), None)]
         self.history_pages: list[GmailHistoryPage | Exception] = []
         self.attachment = b"fixture data"
@@ -166,6 +171,9 @@ class MockGmailProvider:
 
     async def get_message(self, access_token: str, message_id: str):
         del access_token
+        self.get_message_calls.append(message_id)
+        if message_id in self.message_errors:
+            raise self.message_errors[message_id]
         return self.messages[message_id]
 
     async def get_attachment(self, access_token: str, message_id: str, attachment_id: str):
@@ -271,6 +279,32 @@ def test_google_error_classification_is_allowlisted(
     expected: tuple[str | None, str | None, str | None],
 ) -> None:
     assert _classify_google_error(http_status, payload, oauth=oauth) == expected
+
+
+def test_provider_only_converts_messages_get_404_to_recoverable_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = GmailProvider()
+    requested_urls: list[str] = []
+
+    async def missing_request(method: str, url: str, **kwargs):
+        del method, kwargs
+        requested_urls.append(url)
+        raise GmailProviderError(
+            code="gmail_provider_rejected",
+            safe_message="Google Gmail rejected the request",
+            http_status=404,
+            classification="provider_rejected",
+        )
+
+    monkeypatch.setattr(provider, "_request", missing_request)
+    with pytest.raises(GmailMessageNotFoundError):
+        asyncio.run(provider.get_message("fixture-access-token", "gmail-message-id"))
+    assert requested_urls == [f"{provider.api_base}/messages/gmail-message-id"]
+
+    with pytest.raises(GmailProviderError) as profile_error:
+        asyncio.run(provider.get_profile("fixture-access-token"))
+    assert not isinstance(profile_error.value, GmailMessageNotFoundError)
 
 
 def test_oauth_operation_reports_safe_exchange_and_profile_diagnostics(
@@ -546,6 +580,123 @@ def test_expired_history_cursor_uses_bounded_resync_without_duplicates(
     assert database_session.scalar(select(func.count(ReceivedMailMessage.id))) == 1
 
 
+def test_deleted_event_on_later_history_page_is_not_fetched_or_destroyed(
+    client: TestClient,
+    database_session: Session,
+) -> None:
+    _, _, _, headers = owner_setup(client, database_session)
+    provider = MockGmailProvider()
+    provider.pages = [(('gmail-message-1',), None)]
+    provider.messages = {
+        "gmail-message-1": _message("gmail-message-1", "gmail-thread-1")
+    }
+    with override_provider(provider):
+        account = _connect(client, database_session, headers, provider)
+        assert client.post(
+            f"/api/mail/receiver-accounts/{account.id}/sync",
+            headers=headers,
+        ).status_code == 200
+        provider.get_message_calls.clear()
+        provider.history_pages = [
+            GmailHistoryPage(
+                ("gmail-message-1",),
+                (),
+                "history-next-page",
+                "history-page-1",
+            ),
+            GmailHistoryPage(
+                (),
+                ("gmail-message-1",),
+                None,
+                "history-page-2",
+            ),
+        ]
+        synced = client.post(
+            f"/api/mail/receiver-accounts/{account.id}/sync",
+            headers=headers,
+        )
+
+    assert synced.status_code == 200
+    assert synced.json()["data"]["removed_messages"] == 1
+    assert synced.json()["data"]["missing_messages"] == 0
+    assert provider.get_message_calls == []
+    database_session.expire_all()
+    stored = database_session.scalar(
+        select(ReceivedMailMessage).where(
+            ReceivedMailMessage.provider_message_id == "gmail-message-1"
+        )
+    )
+    assert stored is not None
+    assert stored.provider_available is False
+    assert stored.body_text == "Hello from Gmail"
+    assert database_session.get(GmailReceiverAccount, account.id).history_id == "history-page-2"
+
+
+def test_message_disappearing_during_fetch_is_recoverable_and_counted(
+    client: TestClient,
+    database_session: Session,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _, _, _, headers = owner_setup(client, database_session)
+    provider = MockGmailProvider()
+    caplog.set_level(logging.WARNING, logger="app.services.gmail_receiver_service")
+    with override_provider(provider):
+        account = _connect(client, database_session, headers, provider)
+        assert client.post(
+            f"/api/mail/receiver-accounts/{account.id}/sync",
+            headers=headers,
+        ).status_code == 200
+        provider.history_pages = [
+            GmailHistoryPage(
+                ("gmail-valid-id", "gmail-missing-id"),
+                (),
+                None,
+                "history-mixed",
+            )
+        ]
+        provider.messages["gmail-valid-id"] = _message(
+            "gmail-valid-id",
+            "gmail-thread-id",
+        )
+        provider.message_errors["gmail-missing-id"] = GmailMessageNotFoundError()
+        provider.get_message_calls.clear()
+        synced = client.post(
+            f"/api/mail/receiver-accounts/{account.id}/sync",
+            headers=headers,
+        )
+
+    assert synced.status_code == 200
+    assert synced.json()["data"]["imported_messages"] == 1
+    assert synced.json()["data"]["missing_messages"] == 1
+    assert set(provider.get_message_calls) == {"gmail-valid-id", "gmail-missing-id"}
+    assert "gmail-thread-id" not in provider.get_message_calls
+    database_session.expire_all()
+    stored_account = database_session.get(GmailReceiverAccount, account.id)
+    assert stored_account is not None
+    assert stored_account.history_id == "history-mixed"
+    assert stored_account.last_sync_error_code is None
+    assert database_session.scalar(
+        select(func.count(ReceivedMailMessage.id)).where(
+            ReceivedMailMessage.provider_message_id == "gmail-valid-id"
+        )
+    ) == 1
+    warning = database_session.scalar(
+        select(AuthorizationAudit)
+        .where(AuthorizationAudit.action == "gmail.receiver.sync.warning")
+        .order_by(AuthorizationAudit.created_at.desc())
+    )
+    assert warning is not None
+    assert warning.details["warning_code"] == "gmail_messages_no_longer_available"
+    assert warning.details["missing_message_count"] == 1
+    log_record = next(
+        item
+        for item in caplog.records
+        if item.message.startswith("gmail_receiver_sync_warning ")
+    )
+    assert "gmail-valid-id" not in log_record.message
+    assert "gmail-missing-id" not in log_record.message
+
+
 def test_incremental_checkpoint_paginates_and_active_lease_blocks_overlap(
     client: TestClient,
     database_session: Session,
@@ -686,7 +837,18 @@ def test_incremental_sync_failure_records_specific_provider_operation(
             f"/api/mail/receiver-accounts/{account.id}/sync",
             headers=headers,
         ).status_code == 200
+        provider.messages["gmail-unprocessed-id"] = _message(
+            "gmail-unprocessed-id",
+            "gmail-unprocessed-thread",
+        )
+        provider.get_message_calls.clear()
         provider.history_pages = [
+            GmailHistoryPage(
+                ("gmail-unprocessed-id",),
+                (),
+                "next-history-page",
+                "history-not-committed",
+            ),
             GmailProviderError(
                 code="gmail_permission_insufficient",
                 safe_message="Google did not grant sufficient Gmail permission",
@@ -709,6 +871,9 @@ def test_incremental_sync_failure_records_specific_provider_operation(
     assert diagnostic.json()["data"]["diagnostic"]["provider_http_status"] == 403
     assert diagnostic.json()["data"]["diagnostic"]["provider_reason_code"] == "insufficientPermissions"
     assert diagnostic.json()["data"]["diagnostic"]["classification"] == "permission_insufficient"
+    assert provider.get_message_calls == []
+    database_session.expire_all()
+    assert database_session.get(GmailReceiverAccount, account.id).history_id == "history-final"
 
 
 def test_scheduled_sync_refresh_failure_is_persisted_without_credentials(

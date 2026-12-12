@@ -37,6 +37,7 @@ from app.providers.gmail import (
     GMAIL_SEND_SCOPE,
     GmailAuthorizationRevokedError,
     GmailHistoryExpiredError,
+    GmailMessageNotFoundError,
     GmailOAuthNotConfiguredError,
     GmailProvider,
     GmailProviderError,
@@ -143,6 +144,7 @@ class SyncResult:
     imported_messages: int
     updated_messages: int
     removed_messages: int
+    missing_messages: int
     capped: bool
 
 
@@ -938,6 +940,7 @@ async def synchronize_receiver_account(
         access_token = await _access_token(session, account, provider)
         message_ids: list[str] = []
         deleted_ids: set[str] = set()
+        missing_ids: set[str] = set()
         checkpoint: str | None = account.history_id
         continuation_token: str | None = None
         if account.history_id:
@@ -979,21 +982,30 @@ async def synchronize_receiver_account(
                 if not page_token:
                     break
             capped = bool(page_token)
-        unique_message_ids = list(dict.fromkeys(message_ids))
+        unique_message_ids = [
+            message_id
+            for message_id in dict.fromkeys(message_ids)
+            if message_id not in deleted_ids
+        ]
         if sync_mode in {"initial", "bounded_resync"}:
             unique_message_ids = unique_message_ids[: settings.gmail_initial_sync_message_cap]
         for message_id in unique_message_ids:
             failure_stage = _sync_provider_stage(sync_mode, "message_get")
-            payload = await provider.get_message(access_token, message_id)
+            try:
+                payload = await provider.get_message(access_token, message_id)
+            except GmailMessageNotFoundError:
+                missing_ids.add(message_id)
+                continue
             failure_stage = _sync_provider_stage(sync_mode, "message_persist")
             _, created = _upsert_message(session, account, payload)
             imported += int(created)
             updated += int(not created)
-        if deleted_ids:
+        unavailable_ids = deleted_ids | missing_ids
+        if unavailable_ids:
             records = session.scalars(
                 select(ReceivedMailMessage).where(
                     ReceivedMailMessage.receiver_account_id == account.id,
-                    ReceivedMailMessage.provider_message_id.in_(deleted_ids),
+                    ReceivedMailMessage.provider_message_id.in_(unavailable_ids),
                 )
             ).all()
             for message in records:
@@ -1013,7 +1025,43 @@ async def synchronize_receiver_account(
         account.initial_sync_state = "complete"
         account.sync_lease_token = None
         account.sync_lease_expires_at = None
+        if missing_ids:
+            add_authorization_audit(
+                session,
+                tenant_id=account.tenant_id,
+                actor_user_id=(
+                    context.user.id
+                    if context is not None
+                    else account.updated_by_user_id or account.created_by_user_id
+                ),
+                action="gmail.receiver.sync.warning",
+                target_membership_id=(context.membership.id if context is not None else None),
+                details={
+                    "account_id": str(account.id),
+                    "trigger": "manual" if manual else "scheduled",
+                    "sync_mode": sync_mode,
+                    "warning_code": "gmail_messages_no_longer_available",
+                    "missing_message_count": len(missing_ids),
+                },
+            )
         session.commit()
+        if missing_ids:
+            logger.warning(
+                "gmail_receiver_sync_warning %s",
+                json.dumps(
+                    {
+                        "event": "gmail_receiver_sync_warning",
+                        "tenant_id": str(account.tenant_id),
+                        "account_id": str(account.id),
+                        "trigger": "manual" if manual else "scheduled",
+                        "sync_mode": sync_mode,
+                        "warning_code": "gmail_messages_no_longer_available",
+                        "missing_message_count": len(missing_ids),
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ),
+            )
         session.refresh(account)
         return SyncResult(
             account=account,
@@ -1021,6 +1069,7 @@ async def synchronize_receiver_account(
             imported_messages=imported,
             updated_messages=updated,
             removed_messages=removed,
+            missing_messages=len(missing_ids),
             capped=capped,
         )
     except Exception as exception:

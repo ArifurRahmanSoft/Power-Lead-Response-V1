@@ -490,7 +490,7 @@ async def manual_gmail_sync(
     except Exception as exception:
         _service_error(exception)
         raise
-    return GmailSyncResponse(data=GmailSyncData(receiver_account_id=result.account.id, sync_mode=result.sync_mode, imported_messages=result.imported_messages, updated_messages=result.updated_messages, removed_messages=result.removed_messages, capped=result.capped, initial_sync_state=result.account.initial_sync_state, last_successful_sync_at=result.account.last_successful_sync_at))
+    return GmailSyncResponse(data=GmailSyncData(receiver_account_id=result.account.id, sync_mode=result.sync_mode, imported_messages=result.imported_messages, updated_messages=result.updated_messages, removed_messages=result.removed_messages, missing_messages=result.missing_messages, capped=result.capped, initial_sync_state=result.account.initial_sync_state, last_successful_sync_at=result.account.last_successful_sync_at))
 
 
 @oauth_callback_router.get("/api/integrations/google/gmail/oauth/callback", response_model=GmailOAuthCallbackResponse)
